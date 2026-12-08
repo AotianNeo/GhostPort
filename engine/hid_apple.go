@@ -256,10 +256,7 @@ func encodeAppleTrackpad2Report(frame TouchFrame) []byte {
 		ay := scaleAppleY(c.Y)
 		id1 := (c.ID % 15) + 1
 		if c.TipDown || buttons != 0 {
-			p := byte(10)
-			if c.Pressure > 0 {
-				p = byte(clampInt(int(c.Pressure)/4, 5, 60))
-			}
+			p := byte(5)
 			if buttons != 0 {
 				p = 120
 			}
@@ -610,11 +607,10 @@ func (a *appleProfile) encodeMultitouchLocked(frame TouchFrame) [][]byte {
 			major = 20
 			minor = 20
 			size = 10
-			if c.Pressure > 0 {
-				pressure = byte(clampInt(int(c.Pressure)/4, 5, 60))
-			} else {
-				pressure = 10
-			}
+			// Normal capacitive touch must stay at VoodooInput baseline pressure=5;
+			// Android screens report pressure=1.0 (255), which triggers macOS Force Touch
+			// palm/press suppression and cancels 2-finger scroll if forwarded above ~30.
+			pressure = 5
 			if btn != 0 {
 				pressure = 120
 			}

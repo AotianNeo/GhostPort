@@ -1245,13 +1245,24 @@ public final class MainActivity extends Activity {
             mTouchStream.setTargetPort(isPrecisionMode ? HidTouchStream.PORT_PRECISION : HidTouchStream.PORT_MOUSE);
         }
 
-        // Pre-allocated zero-GC arrays for 5-finger precision frames
+        // Pre-allocated zero-GC arrays for 5-finger precision frames + out-of-bounds isotropic anchor
         final int[] cIds = new int[5];
         final boolean[] cTips = new boolean[5];
         final boolean[] cConfs = new boolean[5];
         final int[] cPress = new int[5];
         final int[] cXs = new int[5];
         final int[] cYs = new int[5];
+        final android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        final float pxPerMmX = (dm.xdpi >= 100f && dm.xdpi <= 1000f) ? (dm.xdpi / 25.4f) : (dm.density * 160f / 25.4f);
+        final float pxPerMmY = (dm.ydpi >= 100f && dm.ydpi <= 1000f) ? (dm.ydpi / 25.4f) : (dm.density * 160f / 25.4f);
+        final boolean isAppleMode = "apple".equals(activeMode);
+        // Virtual physical surface (mm): Apple MT2 = 156.0 x 110.4 mm, Windows PTP = 100.0 x 64.0 mm
+        final float surfWmm = isAppleMode ? 156.0f : 100.0f;
+        final float surfHmm = isAppleMode ? 110.4f : 64.0f;
+        final float padGain = isAppleMode ? 1.15f : 1.05f;
+        final float unitsPerPxX = (padGain * 4095f) / (surfWmm * pxPerMmX);
+        final float unitsPerPxY = (padGain * 4095f) / (surfHmm * pxPerMmY);
+        final float[] precAnchor = new float[]{0f, 0f};
 
         // State for Universal Mouse mode
         final float density = getResources().getDisplayMetrics().density;
@@ -1283,10 +1294,15 @@ public final class MainActivity extends Activity {
 
             if (isPrecisionMode) {
                 // ===== 5-Finger Precision (Windows PTP / Apple Magic Trackpad) Unbuffered Path =====
-                int w = Math.max(1, v.getWidth());
-                int h = Math.max(1, v.getHeight());
+                // Anchors first touch to virtual center (2048, 2048) with isotropic physical DPI scaling
+                // so dragging/scrolling continues smoothly even when fingers leave the pad rectangle.
                 int pc = ev.getPointerCount();
                 int count = Math.min(5, pc);
+
+                if (act == MotionEvent.ACTION_DOWN) {
+                    precAnchor[0] = ev.getX(0);
+                    precAnchor[1] = ev.getY(0);
+                }
 
                 if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
                     mActiveFingers = count;
@@ -1295,8 +1311,8 @@ public final class MainActivity extends Activity {
                         cTips[p] = true;
                         cConfs[p] = true;
                         cPress[p] = mapPressure(ev.getPressure(p), true);
-                        cXs[p] = normCoord(ev.getX(p), w);
-                        cYs[p] = normCoord(ev.getY(p), h);
+                        cXs[p] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
+                        cYs[p] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
                     }
                     if (!mDemoMode && hidActive && mTouchStream != null) {
                         mTouchStream.sendTouchFrame(mHeldMouseButtons, count,
@@ -1316,8 +1332,8 @@ public final class MainActivity extends Activity {
                                 cTips[p] = true;
                                 cConfs[p] = true;
                                 cPress[p] = mapPressure(ev.getHistoricalPressure(p, hi), true);
-                                cXs[p] = normCoord(ev.getHistoricalX(p, hi), w);
-                                cYs[p] = normCoord(ev.getHistoricalY(p, hi), h);
+                                cXs[p] = mapAnchoredCoord(ev.getHistoricalX(p, hi), precAnchor[0], unitsPerPxX);
+                                cYs[p] = mapAnchoredCoord(ev.getHistoricalY(p, hi), precAnchor[1], unitsPerPxY);
                             }
                             mTouchStream.sendTouchFrame(mHeldMouseButtons, count,
                                     cIds, cTips, cConfs, cPress, cXs, cYs, tMs, false);
@@ -1328,8 +1344,8 @@ public final class MainActivity extends Activity {
                             cTips[p] = true;
                             cConfs[p] = true;
                             cPress[p] = mapPressure(ev.getPressure(p), true);
-                            cXs[p] = normCoord(ev.getX(p), w);
-                            cYs[p] = normCoord(ev.getY(p), h);
+                            cXs[p] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
+                            cYs[p] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
                         }
                         mTouchStream.sendTouchFrame(mHeldMouseButtons, count,
                                 cIds, cTips, cConfs, cPress, cXs, cYs, ev.getEventTime(), false);
@@ -1344,8 +1360,8 @@ public final class MainActivity extends Activity {
                         cTips[outCount] = !lifting;
                         cConfs[outCount] = true;
                         cPress[outCount] = lifting ? 0 : mapPressure(ev.getPressure(p), true);
-                        cXs[outCount] = normCoord(ev.getX(p), w);
-                        cYs[outCount] = normCoord(ev.getY(p), h);
+                        cXs[outCount] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
+                        cYs[outCount] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
                         outCount++;
                     }
                     if (!mDemoMode && hidActive && mTouchStream != null) {
@@ -1360,8 +1376,8 @@ public final class MainActivity extends Activity {
                     cTips[0] = false;
                     cConfs[0] = true;
                     cPress[0] = 0;
-                    cXs[0] = normCoord(ev.getX(0), w);
-                    cYs[0] = normCoord(ev.getY(0), h);
+                    cXs[0] = mapAnchoredCoord(ev.getX(0), precAnchor[0], unitsPerPxX);
+                    cYs[0] = mapAnchoredCoord(ev.getY(0), precAnchor[1], unitsPerPxY);
                     if (!mDemoMode && hidActive && mTouchStream != null) {
                         mTouchStream.sendTouchFrame(mHeldMouseButtons, 1,
                                 cIds, cTips, cConfs, cPress, cXs, cYs, ev.getEventTime(), true);
@@ -1855,8 +1871,8 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private static int normCoord(float val, int dim) {
-        int n = Math.round((val * 4095f) / Math.max(1, dim));
+    private static int mapAnchoredCoord(float val, float anchor, float unitsPerPx) {
+        int n = 2048 + Math.round((val - anchor) * unitsPerPx);
         if (n < 0) return 0;
         if (n > 4095) return 4095;
         return n;
