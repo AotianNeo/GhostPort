@@ -31,10 +31,12 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URL;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
@@ -78,9 +80,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = "1.1.0";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
+    private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
+    private static final String VENTOY_FALLBACK_URL = "https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz";
+    private static final long VENTOY_EFI_BYTES = 33554432L; // Exact 32 MiB (65536 * 512)
     private static final String LOG_PATH = RUNTIME_DIR + "/ghostport.log";
     private static final String LOG_OLD_PATH = RUNTIME_DIR + "/ghostport.log.1";
     private static final long MAX_LOG_BYTES = 512 * 1024L;
@@ -226,7 +231,7 @@ public final class UsbCtl {
         public final int lun;
         public final String displayPath;
         public final String kernelPath;
-        public final String driveMode; // "fat32", "dvd", "hdd"
+        public final String driveMode; // "fat32", "dir_fat32", "dir_exfat", "ventoy", "dvd", "hdd"
         public final boolean cdrom;
         public final boolean ro;
 
@@ -236,7 +241,7 @@ public final class UsbCtl {
             this.kernelPath = kernelPath;
             this.driveMode = normalizeDriveMode(driveMode, false);
             this.cdrom = "dvd".equals(this.driveMode);
-            this.ro = this.cdrom || "fat32".equals(this.driveMode) || ro;
+            this.ro = this.cdrom || "fat32".equals(this.driveMode) || isDirectoryDriveMode(this.driveMode) || ro;
         }
 
         public LunSpec(int lun, String displayPath, String kernelPath, boolean cdrom, boolean ro) {
@@ -244,9 +249,16 @@ public final class UsbCtl {
         }
     }
 
+    private static boolean isDirectoryDriveMode(String mode) {
+        return "dir_fat32".equals(mode) || "dir_exfat".equals(mode) || "ventoy".equals(mode);
+    }
+
     private static String normalizeDriveMode(String rawMode, boolean cdromFallback) {
         if (rawMode != null) {
             String m = rawMode.trim().toLowerCase(Locale.ROOT);
+            if ("dir_fat32".equals(m) || "dir-fat32".equals(m) || "folder_fat32".equals(m) || "fat32_dir".equals(m)) return "dir_fat32";
+            if ("dir_exfat".equals(m) || "dir-exfat".equals(m) || "folder_exfat".equals(m) || "exfat".equals(m) || "vexfat".equals(m)) return "dir_exfat";
+            if ("ventoy".equals(m) || "vventoy".equals(m) || "virtual_ventoy".equals(m)) return "ventoy";
             if ("fat32".equals(m) || "vfat".equals(m) || "vfat32".equals(m)) return "fat32";
             if ("dvd".equals(m) || "cdrom".equals(m) || "cd".equals(m)) return "dvd";
             if ("hdd".equals(m) || "disk".equals(m) || "usb".equals(m)) return "hdd";
@@ -790,6 +802,16 @@ public final class UsbCtl {
                 res.put("deleted", rawPath);
                 return res;
             }
+            if ("POST".equals(method) && "/api/ventoy/install".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String source = JsonUtil.str(req, "source", "auto").trim();
+                String ver = installVentoyPayload(source);
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("ventoy_version", ver);
+                res.put("message", "Ventoy " + ver + " 核心安装完成");
+                return res;
+            }
             if ("POST".equals(method) && "/api/charge".equals(path)) {
                 Map<String, Object> req = JsonUtil.parseObject(body);
                 boolean suspend = JsonUtil.bool(req, "suspend", false);
@@ -1130,6 +1152,9 @@ public final class UsbCtl {
     // ==================== Multi-LUN Virtual Drive Controller ====================
 
     private static String describeDriveModeZh(String mode) {
+        if ("ventoy".equals(mode)) return "虚拟 Ventoy 启动盘";
+        if ("dir_exfat".equals(mode)) return "文件夹虚拟 exFAT";
+        if ("dir_fat32".equals(mode)) return "文件夹虚拟 FAT32";
         if ("fat32".equals(mode)) return "虚拟 FAT32 启动盘";
         if ("dvd".equals(mode)) return "DVD-ROM 光驱";
         return "USB 磁盘";
@@ -1143,10 +1168,14 @@ public final class UsbCtl {
         if (req.containsKey("cdrom")) {
             return JsonUtil.bool(req, "cdrom", false) ? "dvd" : "hdd";
         }
-        // Smart auto-detection: pure optical ISO (no MBR) -> zero-copy Virtual FAT32 USB-HDD;
+        // Smart auto-detection: directory -> Zero-Copy Virtual exFAT;
+        // pure optical ISO (no MBR) -> Zero-Copy Virtual FAT32 USB-HDD;
         // Hybrid ISO (with MBR) or raw disk image -> USB-HDD.
         if (rawPath != null && !rawPath.isEmpty()) {
             File f = new File(toKernelPath(rawPath));
+            if (f.isDirectory()) {
+                return "dir_exfat";
+            }
             if (f.isFile()) {
                 boolean[] sig = probeImageSignature(f);
                 boolean hasMbr = sig[0];
@@ -1163,7 +1192,7 @@ public final class UsbCtl {
             throw new IllegalArgumentException("LUN index must be 0.." + (MAX_LUNS - 1));
         }
         if (rawPath == null || rawPath.isEmpty()) {
-            throw new IllegalArgumentException("Image path is empty");
+            throw new IllegalArgumentException("Image or folder path is empty");
         }
         String kernelPath = toKernelPath(rawPath);
         File f = new File(kernelPath);
@@ -1172,6 +1201,19 @@ public final class UsbCtl {
             canonical = f.getCanonicalPath();
         } catch (IOException e) {
             throw new IllegalArgumentException("Invalid path: " + rawPath);
+        }
+        String normMode = normalizeDriveMode(driveMode, false);
+        if (isDirectoryDriveMode(normMode)) {
+            if (!isAllowedImageDir(canonical)) {
+                throw new IllegalArgumentException("Folder outside allowed storage directories: " + rawPath);
+            }
+            if (!f.exists() || !f.isDirectory()) {
+                throw new IllegalArgumentException("Folder not found: " + rawPath);
+            }
+            if ("ventoy".equals(normMode) && !isVentoyPayloadReady()) {
+                throw new IllegalArgumentException("Ventoy 引导核心未安装，请先下载官方 Ventoy 或导入本地压缩包");
+            }
+            return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, true);
         }
         if (!isAllowedImagePath(canonical)) {
             throw new IllegalArgumentException("Path outside allowed storage directories: " + rawPath);
@@ -1182,33 +1224,32 @@ public final class UsbCtl {
         if (f.length() < 512L) {
             throw new IllegalArgumentException("Image file too small (< 512 bytes): " + rawPath);
         }
-        String normMode = normalizeDriveMode(driveMode, false);
         boolean effRo = "dvd".equals(normMode) || "fat32".equals(normMode) || ro;
         return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, effRo);
     }
 
     private boolean shouldUseGoEngine(List<LunSpec> specs, String requestedEngine) {
         boolean binReady = new File(ENGINE_BIN).canExecute();
-        boolean needsFat32 = false;
+        boolean needsGo = false;
         for (LunSpec sp : specs) {
-            if ("fat32".equals(sp.driveMode)) {
-                needsFat32 = true;
+            if ("fat32".equals(sp.driveMode) || isDirectoryDriveMode(sp.driveMode)) {
+                needsGo = true;
                 break;
             }
         }
         if ("kernel".equals(requestedEngine)) {
-            if (needsFat32) {
-                throw new IllegalArgumentException("虚拟 FAT32 启动盘模式必须使用 GhostPort Go 引擎，无法降级到内核 mass_storage");
+            if (needsGo) {
+                throw new IllegalArgumentException("虚拟 FAT32 / exFAT 文件夹与虚拟 Ventoy 模式必须使用 GhostPort Go 引擎，无法降级到内核 mass_storage");
             }
             return false;
         }
-        if ("ghostport_go".equals(requestedEngine) || "go_v5".equals(requestedEngine) || "ffs_dvd".equals(requestedEngine) || needsFat32) {
+        if ("ghostport_go".equals(requestedEngine) || "go_v5".equals(requestedEngine) || "ffs_dvd".equals(requestedEngine) || needsGo) {
             if (!binReady) {
                 throw new IllegalStateException("GhostPort Go 引擎二进制缺失或无执行权限: " + ENGINE_BIN);
             }
             return true;
         }
-        // Unified Default ("auto"): ALWAYS route ALL virtual drives (fat32, dvd, hdd)
+        // Unified Default ("auto"): ALWAYS route ALL virtual drives (fat32, dir_fat32, dir_exfat, ventoy, dvd, hdd)
         // through our Go userspace FunctionFS engine whenever present, guaranteeing ancient BIOS
         // hardening rules and avoiding kernel f_mass_storage bugs.
         return binReady;
@@ -1225,11 +1266,15 @@ public final class UsbCtl {
                 break;
             }
         }
-        if (last.contains("4 GiB FAT32 limit")) {
-            return "该 ISO 内包含大于 4 GB 的单个文件（超出 FAT32 上限），请改选「DVD-ROM 光驱」模式挂载";
+        if (last.contains("4 GiB FAT32 limit") || last.contains("exceeds 4 GiB")) {
+            return "包含大于 4 GB 的单个文件（超出 FAT32 上限），请改用「虚拟 exFAT」或「DVD-ROM 光驱」模式";
         }
         if (last.contains("neither UDF") || last.contains("ISO9660")) {
             return "无法解析为 UDF/ISO9660 光盘文件系统，请改选「USB 磁盘」模式挂载";
+        }
+        if (last.contains("Ventoy")) {
+            int fatalIdx = last.indexOf("FATAL:");
+            return fatalIdx >= 0 ? last.substring(fatalIdx + 6).trim() : last;
         }
         int fatalIdx = last.indexOf("FATAL:");
         if (fatalIdx >= 0) {
@@ -1274,9 +1319,14 @@ public final class UsbCtl {
             cmd.add(FFS_STORAGE_MNT_DIR);
             cmd.add("--ready-file");
             cmd.add(STORAGE_READY_PATH);
+            cmd.add("--ventoy-dir");
+            cmd.add(VENTOY_DIR);
             for (LunSpec sp : specs) {
                 String mode;
                 if ("fat32".equals(sp.driveMode)) mode = "fat32";
+                else if ("dir_fat32".equals(sp.driveMode)) mode = "dir_fat32";
+                else if ("dir_exfat".equals(sp.driveMode)) mode = "dir_exfat";
+                else if ("ventoy".equals(sp.driveMode)) mode = "ventoy";
                 else if ("dvd".equals(sp.driveMode)) mode = "dvd";
                 else mode = "disk";
                 String rw = sp.ro ? "ro" : "rw";
@@ -1286,15 +1336,14 @@ public final class UsbCtl {
 
             File logFile = new File(STORAGE_LOG_PATH);
             ProcessBuilder pb = new ProcessBuilder(cmd);
-            // CRITICAL: Disable Go 1.14+ async preemption (SIGURG) so Linux FunctionFS
-            // ffs_epfile_io(wait_for_completion_interruptible) never aborts/dequeues in-flight
-            // USB transfers mid-packet!
+            // CRITICAL: Disable Go 1.14+ async preemption (SIGURG) as defense-in-depth alongside
+            // ghostport-engine's built-in per-syscall rt_sigprocmask SIGURG guard.
             pb.environment().put("GODEBUG", "asyncpreemptoff=1");
             pb.redirectErrorStream(true);
             pb.redirectOutput(logFile);
             mFfsStorageProc = pb.start();
 
-            long deadline = SystemClock.elapsedRealtime() + 5000L;
+            long deadline = SystemClock.elapsedRealtime() + 15000L;
             while (SystemClock.elapsedRealtime() < deadline) {
                 if (new File(STORAGE_READY_PATH).exists()) {
                     log("ghostport-engine storage ready (LUNs=" + specs.size() + ")");
@@ -1547,8 +1596,10 @@ public final class UsbCtl {
                     startFfsStorageEngine(specs);
                     storageFuncTarget = FFS_STORAGE_FUNC_DIR;
                     for (LunSpec sp : specs) {
+                        File lf = new File(sp.kernelPath);
                         log("Configured ghostport_go lun." + sp.lun + " -> " + sp.kernelPath
-                                + " (mode=" + sp.driveMode + ", ro=" + sp.ro + ", bytes=" + new File(sp.kernelPath).length() + ")");
+                                + " (mode=" + sp.driveMode + ", ro=" + sp.ro
+                                + (lf.isDirectory() ? ", dir)" : (", bytes=" + lf.length() + ")")));
                     }
                 } else {
                     // Explicit Kernel f_mass_storage fallback
@@ -1588,8 +1639,11 @@ public final class UsbCtl {
                     String primaryMode = specs.get(0).driveMode;
                     String productStr = keepHid
                             ? ("ptp".equals(stackedHidMode) ? "GhostPort Boot+PTP" : "GhostPort Boot+HID")
+                            : ("ventoy".equals(primaryMode) ? "GhostPort Ventoy"
+                            : ("dir_exfat".equals(primaryMode) ? "GhostPort exFAT"
+                            : ("dir_fat32".equals(primaryMode) ? "GhostPort FAT32"
                             : ("fat32".equals(primaryMode) ? "GhostPort Boot"
-                            : ("dvd".equals(primaryMode) ? "GhostPort DVD-ROM" : "GhostPort Disk"));
+                            : ("dvd".equals(primaryMode) ? "GhostPort DVD-ROM" : "GhostPort Disk")))));
                     String pidStr = keepHid
                             ? ("ptp".equals(stackedHidMode) ? "0xa4ae" : "0xa4ac")
                             : "0xa4a5";
@@ -2644,11 +2698,13 @@ public final class UsbCtl {
             scanDirRecursive(dir, 0, maxDepth, dedup, mountedByPath);
         }
 
-        // Also include any currently mounted image even if outside configured dirs
+        // Also include any currently mounted file image even if outside configured dirs (skip mounted folders)
         for (LunSpec sp : mountedByPath.values()) {
             if (!dedup.containsKey(sp.kernelPath)) {
                 File f = new File(sp.kernelPath);
-                dedup.put(sp.kernelPath, imageEntryMap(f, sp));
+                if (f.isFile()) {
+                    dedup.put(sp.kernelPath, imageEntryMap(f, sp));
+                }
             }
         }
 
@@ -2887,6 +2943,165 @@ public final class UsbCtl {
             throw new RuntimeException("Failed to delete " + canon);
         }
         log("Deleted disk image " + canon);
+    }
+
+    // ==================== Official Ventoy Payload Manager ====================
+
+    private static boolean isVentoyPayloadReady() {
+        File boot = new File(VENTOY_DIR, "boot.img");
+        File core = new File(VENTOY_DIR, "core.img");
+        File efi = new File(VENTOY_DIR, "ventoy.disk.img");
+        return boot.isFile() && boot.length() >= 446L
+                && core.isFile() && core.length() >= 1024L
+                && efi.isFile() && efi.length() == VENTOY_EFI_BYTES;
+    }
+
+    private static String getVentoyVersion() {
+        if (!isVentoyPayloadReady()) return "";
+        String v = readTrim(VENTOY_DIR + "/version.txt");
+        return v.isEmpty() ? "installed" : v;
+    }
+
+    private String resolveLatestVentoyDownloadUrl() {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL("https://api.github.com/repos/ventoy/Ventoy/releases/latest");
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(12_000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "GhostPort/" + VERSION);
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            if (conn.getResponseCode() == 200) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                try (InputStream is = conn.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                }
+                Map<String, Object> rel = JsonUtil.parseObject(new String(baos.toByteArray(), StandardCharsets.UTF_8));
+                Object assetsObj = rel.get("assets");
+                if (assetsObj instanceof List) {
+                    for (Object item : (List<?>) assetsObj) {
+                        if (!(item instanceof Map)) continue;
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> a = (Map<String, Object>) item;
+                        String name = JsonUtil.str(a, "name", "");
+                        String dl = JsonUtil.str(a, "browser_download_url", "");
+                        if (name.endsWith("-linux.tar.gz") && !dl.isEmpty()) {
+                            return dl;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("resolveLatestVentoyDownloadUrl fallback (" + t + ")");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return VENTOY_FALLBACK_URL;
+    }
+
+    private void downloadUrlToFile(String startUrl, File dest) throws IOException {
+        String currentUrl = startUrl;
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15_000);
+            conn.setReadTimeout(120_000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "GhostPort/" + VERSION);
+            try {
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) {
+                        throw new IOException("Redirect without Location header");
+                    }
+                    currentUrl = new URL(new URL(currentUrl), loc).toString();
+                    continue;
+                }
+                if (code != 200) {
+                    throw new IOException("HTTP " + code + " from " + currentUrl);
+                }
+                try (InputStream is = new BufferedInputStream(conn.getInputStream(), 32768);
+                     OutputStream os = new BufferedOutputStream(new FileOutputStream(dest), 32768)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        os.write(buf, 0, n);
+                    }
+                }
+                return;
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new IOException("Too many HTTP redirects downloading Ventoy");
+    }
+
+    private String installVentoyPayload(String rawSource) {
+        if (!new File(ENGINE_BIN).canExecute()) {
+            throw new IllegalStateException("GhostPort Go 引擎二进制缺失: " + ENGINE_BIN);
+        }
+        File vdir = new File(VENTOY_DIR);
+        if (!vdir.exists() && !vdir.mkdirs()) {
+            throw new RuntimeException("无法创建 Ventoy 目录: " + VENTOY_DIR);
+        }
+        String src = rawSource == null ? "" : rawSource.trim();
+        File localArchive;
+        boolean deleteAfter = false;
+
+        if (src.isEmpty() || "auto".equalsIgnoreCase(src) || src.startsWith("http://") || src.startsWith("https://")) {
+            String url = (src.startsWith("http://") || src.startsWith("https://")) ? src : resolveLatestVentoyDownloadUrl();
+            log("Downloading official Ventoy archive: " + url);
+            localArchive = new File(VENTOY_DIR, ".ventoy_dl.tmp");
+            try {
+                downloadUrlToFile(url, localArchive);
+            } catch (IOException e) {
+                deletePathSilent(localArchive.getAbsolutePath());
+                throw new RuntimeException("下载官方 Ventoy 失败: " + e.getMessage(), e);
+            }
+            deleteAfter = true;
+        } else {
+            String kPath = toKernelPath(src);
+            File f = new File(kPath);
+            String canon;
+            try {
+                canon = f.getCanonicalPath();
+            } catch (IOException e) {
+                throw new IllegalArgumentException("无效路径: " + src);
+            }
+            boolean allowed = isAllowedImagePath(canon)
+                    || canon.startsWith(APP_DATA_DIR + "/cache/")
+                    || canon.startsWith(APP_DATA_DIR + "/files/");
+            if (!allowed) {
+                throw new IllegalArgumentException("路径不在允许范围内: " + src);
+            }
+            if (!f.isFile() || f.length() < 1024L) {
+                throw new IllegalArgumentException("Ventoy 压缩包不存在或已损坏: " + src);
+            }
+            localArchive = f;
+            deleteAfter = canon.startsWith(APP_DATA_DIR + "/cache/");
+        }
+
+        try {
+            CmdRes r = runCmd(90_000L, ENGINE_BIN, "--install-ventoy", localArchive.getAbsolutePath(), "--ventoy-dir", VENTOY_DIR);
+            if (r.code != 0) {
+                throw new RuntimeException("安装 Ventoy 核心失败: " + extractConciseEngineError(r.out));
+            }
+            if (!isVentoyPayloadReady()) {
+                throw new RuntimeException("Ventoy 核心解压校验未通过，请确认压缩包完整");
+            }
+            String ver = getVentoyVersion();
+            log("Installed official Ventoy core v" + ver + " into " + VENTOY_DIR);
+            return ver;
+        } finally {
+            if (deleteAfter) {
+                deletePathSilent(localArchive.getAbsolutePath());
+            }
+        }
     }
 
     // ==================== Charging Suspend Control ====================
@@ -3436,12 +3651,14 @@ public final class UsbCtl {
         List<LunSpec> activeLuns = getEffectiveActiveLuns();
         List<Map<String, Object>> lunList = new ArrayList<>();
         for (LunSpec sp : activeLuns) {
+            File f = new File(sp.kernelPath);
             Map<String, Object> lm = new LinkedHashMap<>();
             lm.put("lun", sp.lun);
             lm.put("path", sp.displayPath);
             lm.put("kernel_path", sp.kernelPath);
-            lm.put("name", new File(sp.kernelPath).getName());
-            lm.put("size", new File(sp.kernelPath).length());
+            lm.put("name", f.getName());
+            lm.put("is_dir", f.isDirectory());
+            lm.put("size", f.isDirectory() ? 0L : f.length());
             lm.put("drive_mode", sp.driveMode);
             lm.put("cdrom", sp.cdrom);
             lm.put("ro", sp.ro);
@@ -3500,6 +3717,10 @@ public final class UsbCtl {
         m.put("hid_engine_alive", hidEngineAlive);
         m.put("max_luns", MAX_LUNS);
         m.put("luns", lunList);
+        boolean ventoyReady = isVentoyPayloadReady();
+        m.put("ventoy_ready", ventoyReady);
+        m.put("ventoy_version", ventoyReady ? getVentoyVersion() : "");
+        m.put("ventoy_dir", VENTOY_DIR);
         synchronized (mDirsLock) {
             m.put("image_dirs", new ArrayList<>(mImageDirs));
             m.put("default_image_dir", mDefaultImageDir);
@@ -3563,6 +3784,9 @@ public final class UsbCtl {
                 }
             }
         }
+        System.out.println("Ventoy Core      : " + (JsonUtil.bool(m, "ventoy_ready", false)
+                ? ("READY (v" + JsonUtil.str(m, "ventoy_version", "") + ")")
+                : "NOT INSTALLED"));
         System.out.println("rndis0           : exists=" + JsonUtil.bool(m, "rndis_exists", false)
                 + " up=" + JsonUtil.bool(m, "rndis_up", false)
                 + (JsonUtil.str(m, "rndis_ip", "").isEmpty() ? "" : " ip=" + JsonUtil.str(m, "rndis_ip", "")));
@@ -3666,11 +3890,12 @@ public final class UsbCtl {
                 reply = JsonUtil.request("POST", base + "/api/mode", token, JsonUtil.stringify(req), 12000);
                 break;
             }
-            case "mount": {
+            case "mount":
+            case "mount-dir": {
                 if (args.length < 2) { printUsage(); return 1; }
                 String path = args[1];
                 int lun = 0;
-                String driveMode = "auto";
+                String driveMode = "mount-dir".equals(cmd) ? "dir_exfat" : "auto";
                 Boolean roOverride = null;
                 String strategy = "pure";
                 String usbSpeed = "hs";
@@ -3679,7 +3904,13 @@ public final class UsbCtl {
                 for (int i = 2; i < args.length; i++) {
                     String a = args[i];
                     if ("--lun".equals(a) && i + 1 < args.length) lun = Integer.parseInt(args[++i]);
-                    else if ("--fat32".equals(a) || "--vfat".equals(a)) { driveMode = "fat32"; roOverride = true; }
+                    else if ("--ventoy".equals(a)) { driveMode = "ventoy"; roOverride = true; }
+                    else if ("--exfat".equals(a) || "--dir-exfat".equals(a)) { driveMode = "dir_exfat"; roOverride = true; }
+                    else if ("--dir-fat32".equals(a)) { driveMode = "dir_fat32"; roOverride = true; }
+                    else if ("--fat32".equals(a) || "--vfat".equals(a)) {
+                        driveMode = "mount-dir".equals(cmd) ? "dir_fat32" : "fat32";
+                        roOverride = true;
+                    }
                     else if ("--cdrom".equals(a) || "--dvd".equals(a)) { driveMode = "dvd"; roOverride = true; }
                     else if ("--disk".equals(a) || "--hdd".equals(a)) { driveMode = "hdd"; }
                     else if ("--rw".equals(a)) { roOverride = false; if ("auto".equals(driveMode)) driveMode = "hdd"; }
@@ -3702,7 +3933,35 @@ public final class UsbCtl {
                 req.put("usb_speed", usbSpeed);
                 req.put("engine", engine);
                 req.put("append", append);
-                reply = JsonUtil.request("POST", base + "/api/mount", token, JsonUtil.stringify(req), 15000);
+                reply = JsonUtil.request("POST", base + "/api/mount", token, JsonUtil.stringify(req), 25000);
+                break;
+            }
+            case "ventoy": {
+                String sub = args.length >= 2 ? args[1].trim().toLowerCase(Locale.ROOT) : "status";
+                if ("install".equals(sub)) {
+                    String src = args.length >= 3 ? args[2] : "auto";
+                    Map<String, Object> req = new LinkedHashMap<>();
+                    req.put("source", src);
+                    reply = JsonUtil.request("POST", base + "/api/ventoy/install", token, JsonUtil.stringify(req), 180000);
+                } else if ("mount".equals(sub) && args.length >= 3) {
+                    String dirPath = args[2];
+                    String usbSpeed = "hs";
+                    String strategy = "pure";
+                    for (int i = 3; i < args.length; i++) {
+                        if ("--usb3".equals(args[i]) || "--ss".equals(args[i])) usbSpeed = "ss";
+                        else if ("--composite".equals(args[i])) strategy = "composite";
+                    }
+                    Map<String, Object> req = new LinkedHashMap<>();
+                    req.put("path", dirPath);
+                    req.put("lun", 0);
+                    req.put("drive_mode", "ventoy");
+                    req.put("ro", true);
+                    req.put("strategy", strategy);
+                    req.put("usb_speed", usbSpeed);
+                    reply = JsonUtil.request("POST", base + "/api/mount", token, JsonUtil.stringify(req), 25000);
+                } else {
+                    reply = JsonUtil.request("GET", base + "/api/status", token, null, 8000);
+                }
                 break;
             }
             case "dirs": {
@@ -3911,6 +4170,8 @@ public final class UsbCtl {
         System.out.println("Usage:");
         System.out.println("  ghostport [status [--json]|charging|mtp|ptp|rndis|ncm|popup|heal]");
         System.out.println("  ghostport mount <img_or_iso> [--lun 0..7] [--fat32|--dvd|--hdd] [--ro|--rw] [--usb2|--usb3] [--pure|--composite] [--append|--kernel]");
+        System.out.println("  ghostport mount-dir <folder> [--exfat|--fat32|--ventoy] [--lun 0..7] [--usb2|--usb3] [--pure|--composite] [--append]");
+        System.out.println("  ghostport ventoy [status|install [auto|<archive>]|mount <iso_folder> [--usb3] [--composite]]");
         System.out.println("  ghostport unmount [lun|all]   (alias: eject)");
         System.out.println("  ghostport dirs [list|add <path>|rm <path>|default <path>|reset]");
         System.out.println("  ghostport mkimg <name_or_path> <size_mb> [fat32|fat16|exfat|ext4|raw] [label]");

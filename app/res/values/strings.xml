@@ -172,5 +172,32 @@
     <string name="toast_enabling_hid">Enabling virtual input…</string>
     <string name="toast_disabling_hid">Disabling virtual input…</string>
     <string name="toast_restarting">Restarting service…</string>
+    <string name="toast_ventoy_installing">Installing official Ventoy core…</string>
     <string name="demo_banner_label">Preview Mode</string>
+
+    <!-- Folder Virtual Drive & Virtual Ventoy -->
+    <string name="card_ventoy_title">Virtual Ventoy</string>
+    <string name="card_ventoy_sub">Pick ISO directly on PC boot</string>
+    <string name="card_folder_title">Map Folder</string>
+    <string name="card_folder_sub">Zero-copy virtual exFAT / FAT32</string>
+    <string name="ventoy_badge_ready">Ready · v%1$s</string>
+    <string name="ventoy_badge_setup">Setup</string>
+    <string name="ventoy_core_ready">Ventoy core ready (v%1$s)</string>
+    <string name="ventoy_core_missing">Download or import the official Ventoy core once (~20 MB)</string>
+    <string name="ventoy_btn_download">Download Official</string>
+    <string name="ventoy_btn_update">Update Core</string>
+    <string name="ventoy_btn_import">Import Archive</string>
+    <string name="ventoy_iso_folder">ISO Folder (Partition 1 · Zero-Copy exFAT)</string>
+    <string name="ventoy_launch_btn">Launch Virtual Ventoy</string>
+    <string name="ventoy_install_first">Install the official Ventoy core above first</string>
+    <string name="folder_dialog_title">Map Folder as Virtual USB Drive</string>
+    <string name="folder_target_label">Target Folder</string>
+    <string name="action_choose_folder">Choose Folder</string>
+    <string name="action_select_this_dir">Select This Folder</string>
+    <string name="mode_dir_exfat_title">Virtual exFAT</string>
+    <string name="mode_dir_exfat_desc">Zero-copy, supports &gt;4 GB files on Windows, macOS &amp; Linux</string>
+    <string name="mode_dir_fat32_title">Virtual FAT32</string>
+    <string name="mode_dir_fat32_desc">Maximum compatibility for UEFI &amp; legacy devices (&lt;4 GB per file)</string>
+    <string name="mode_ventoy_title">Virtual Ventoy</string>
+    <string name="action_mount_folder">Mount Folder</string>
 </resources>

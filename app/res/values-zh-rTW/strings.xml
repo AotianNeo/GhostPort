@@ -172,5 +172,32 @@
     <string name="toast_enabling_hid">正在啟用觸控鍵鼠…</string>
     <string name="toast_disabling_hid">正在停用觸控鍵鼠…</string>
     <string name="toast_restarting">正在重啟服務…</string>
+    <string name="toast_ventoy_installing">正在下載並安裝官方 Ventoy 核心…</string>
     <string name="demo_banner_label">預覽模式</string>
+
+    <!-- 資料夾虛擬碟與虛擬 Ventoy -->
+    <string name="card_ventoy_title">虛擬 Ventoy</string>
+    <string name="card_ventoy_sub">電腦開機直接選擇啟動哪個 ISO</string>
+    <string name="card_folder_title">映射資料夾</string>
+    <string name="card_folder_sub">任意資料夾零複製虛擬 exFAT / FAT32</string>
+    <string name="ventoy_badge_ready">已就緒 · v%1$s</string>
+    <string name="ventoy_badge_setup">需安裝</string>
+    <string name="ventoy_core_ready">Ventoy 引導核心已就緒 (v%1$s)</string>
+    <string name="ventoy_core_missing">首次使用需下載或匯入一次官方 Ventoy 核心（約 20 MB）</string>
+    <string name="ventoy_btn_download">下載官方核心</string>
+    <string name="ventoy_btn_update">更新核心</string>
+    <string name="ventoy_btn_import">匯入本地包</string>
+    <string name="ventoy_iso_folder">ISO 資料夾（分區 1 · 零複製虛擬 exFAT）</string>
+    <string name="ventoy_launch_btn">啟動虛擬 Ventoy</string>
+    <string name="ventoy_install_first">請先點擊上方安裝官方 Ventoy 引導核心</string>
+    <string name="folder_dialog_title">映射資料夾為虛擬隨身碟</string>
+    <string name="folder_target_label">目標資料夾</string>
+    <string name="action_choose_folder">選擇資料夾</string>
+    <string name="action_select_this_dir">選擇此資料夾</string>
+    <string name="mode_dir_exfat_title">虛擬 exFAT</string>
+    <string name="mode_dir_exfat_desc">零複製映射，原生支援 &gt;4 GB 大檔（Win / macOS / Linux）</string>
+    <string name="mode_dir_fat32_title">虛擬 FAT32</string>
+    <string name="mode_dir_fat32_desc">極致相容舊主機板、UEFI 與嵌入式裝置（單檔限 4 GB 內）</string>
+    <string name="mode_ventoy_title">虛擬 Ventoy 啟動碟</string>
+    <string name="action_mount_folder">立即映射掛載</string>
 </resources>

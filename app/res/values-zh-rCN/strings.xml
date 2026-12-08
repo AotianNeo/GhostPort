@@ -172,5 +172,32 @@
     <string name="toast_enabling_hid">正在开启触控键鼠…</string>
     <string name="toast_disabling_hid">正在关闭触控键鼠…</string>
     <string name="toast_restarting">正在重启后台服务…</string>
+    <string name="toast_ventoy_installing">正在下载并安装官方 Ventoy 核心…</string>
     <string name="demo_banner_label">预览模式</string>
+
+    <!-- 文件夹虚拟盘与虚拟 Ventoy -->
+    <string name="card_ventoy_title">虚拟 Ventoy</string>
+    <string name="card_ventoy_sub">电脑开机直接选择启动哪个 ISO</string>
+    <string name="card_folder_title">映射文件夹</string>
+    <string name="card_folder_sub">任意文件夹零拷贝虚拟 exFAT / FAT32</string>
+    <string name="ventoy_badge_ready">已就绪 · v%1$s</string>
+    <string name="ventoy_badge_setup">需安装</string>
+    <string name="ventoy_core_ready">Ventoy 引导核心已就绪 (v%1$s)</string>
+    <string name="ventoy_core_missing">首次使用需下载或导入一次官方 Ventoy 核心（约 20 MB）</string>
+    <string name="ventoy_btn_download">下载官方核心</string>
+    <string name="ventoy_btn_update">更新核心</string>
+    <string name="ventoy_btn_import">导入本地包</string>
+    <string name="ventoy_iso_folder">ISO 文件夹（分区 1 · 零拷贝虚拟 exFAT）</string>
+    <string name="ventoy_launch_btn">启动虚拟 Ventoy</string>
+    <string name="ventoy_install_first">请先点击上方安装官方 Ventoy 引导核心</string>
+    <string name="folder_dialog_title">映射文件夹为虚拟 U 盘</string>
+    <string name="folder_target_label">目标文件夹</string>
+    <string name="action_choose_folder">选择文件夹</string>
+    <string name="action_select_this_dir">选择此文件夹</string>
+    <string name="mode_dir_exfat_title">虚拟 exFAT</string>
+    <string name="mode_dir_exfat_desc">零拷贝映射，原生支持 &gt;4 GB 大文件（Win / macOS / Linux）</string>
+    <string name="mode_dir_fat32_title">虚拟 FAT32</string>
+    <string name="mode_dir_fat32_desc">极致兼容老主板、UEFI 与嵌入式设备（单文件限 4 GB 内）</string>
+    <string name="mode_ventoy_title">虚拟 Ventoy 启动盘</string>
+    <string name="action_mount_folder">立即映射挂载</string>
 </resources>

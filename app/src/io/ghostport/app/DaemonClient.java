@@ -128,7 +128,7 @@ public final class DaemonClient {
             o.put("usb_speed", usbSpeed != null ? usbSpeed : "hs");
             o.put("engine", "auto");
             o.put("append", append);
-            return call("POST", "/api/mount", o, 20000);
+            return call("POST", "/api/mount", o, 25000);
         } catch (Exception e) {
             return new ApiResult(false, 0, null, e.getMessage());
         }
@@ -184,6 +184,16 @@ public final class DaemonClient {
             JSONObject o = new JSONObject();
             o.put("path", path);
             return call("POST", "/api/images/delete", o, 8000);
+        } catch (Exception e) {
+            return new ApiResult(false, 0, null, e.getMessage());
+        }
+    }
+
+    public ApiResult installVentoy(String source) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("source", source != null && !source.isEmpty() ? source : "auto");
+            return call("POST", "/api/ventoy/install", o, 180000);
         } catch (Exception e) {
             return new ApiResult(false, 0, null, e.getMessage());
         }

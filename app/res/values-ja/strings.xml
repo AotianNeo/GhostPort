@@ -172,5 +172,32 @@
     <string name="toast_enabling_hid">仮想入力を有効化中…</string>
     <string name="toast_disabling_hid">仮想入力を無効化中…</string>
     <string name="toast_restarting">サービスを再起動中…</string>
+    <string name="toast_ventoy_installing">公式 Ventoy コアをインストール中…</string>
     <string name="demo_banner_label">プレビューモード</string>
+
+    <!-- フォルダ仮想化と仮想 Ventoy -->
+    <string name="card_ventoy_title">仮想 Ventoy</string>
+    <string name="card_ventoy_sub">PC 起動時に ISO を直接選択</string>
+    <string name="card_folder_title">フォルダ仮想化</string>
+    <string name="card_folder_sub">ゼロコピー仮想 exFAT / FAT32</string>
+    <string name="ventoy_badge_ready">準備完了 · v%1$s</string>
+    <string name="ventoy_badge_setup">未設定</string>
+    <string name="ventoy_core_ready">Ventoy コア準備完了 (v%1$s)</string>
+    <string name="ventoy_core_missing">初回のみ公式 Ventoy コアを取得または読込（約 20 MB）</string>
+    <string name="ventoy_btn_download">公式を取得</string>
+    <string name="ventoy_btn_update">コア更新</string>
+    <string name="ventoy_btn_import">アーカイブ読込</string>
+    <string name="ventoy_iso_folder">ISO フォルダ（パーティション 1 · 仮想 exFAT）</string>
+    <string name="ventoy_launch_btn">仮想 Ventoy を起動</string>
+    <string name="ventoy_install_first">先に上の公式 Ventoy コアをインストールしてください</string>
+    <string name="folder_dialog_title">フォルダを仮想 USB ドライブ化</string>
+    <string name="folder_target_label">対象フォルダ</string>
+    <string name="action_choose_folder">フォルダ選択</string>
+    <string name="action_select_this_dir">このフォルダを選択</string>
+    <string name="mode_dir_exfat_title">仮想 exFAT</string>
+    <string name="mode_dir_exfat_desc">ゼロコピー対応、4 GB 超ファイル可（Win / macOS / Linux）</string>
+    <string name="mode_dir_fat32_title">仮想 FAT32</string>
+    <string name="mode_dir_fat32_desc">UEFI・旧 PC 向け最高互換（1 ファイル 4 GB 未満）</string>
+    <string name="mode_ventoy_title">仮想 Ventoy</string>
+    <string name="action_mount_folder">フォルダをマウント</string>
 </resources>

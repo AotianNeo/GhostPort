@@ -51,11 +51,11 @@ func (f *lunFlags) Set(v string) error {
 	return nil
 }
 
-func openLunSpec(spec string) (*lunUnit, error) {
-	// Format: <idx>:<dvd|cdrom|disk|hdd|fat32>:<ro|rw>:<path>
+func openLunSpec(spec, ventoyDir string) (*lunUnit, error) {
+	// Format: <idx>:<dvd|cdrom|disk|hdd|fat32|dir_fat32|dir_exfat|ventoy>:<ro|rw>:<path>
 	parts := strings.SplitN(spec, ":", 4)
 	if len(parts) != 4 {
-		return nil, fmt.Errorf("invalid --lun spec %q (expected idx:dvd|disk|fat32:ro|rw:path)", spec)
+		return nil, fmt.Errorf("invalid --lun spec %q (expected idx:dvd|disk|fat32|dir_fat32|dir_exfat|ventoy:ro|rw:path)", spec)
 	}
 	idx, err := strconv.Atoi(parts[0])
 	if err != nil || idx < 0 || idx > 7 {
@@ -74,8 +74,14 @@ func openLunSpec(spec string) (*lunUnit, error) {
 		backend, err = NewCachedFileBackend(imgPath, 512, isRo, false, "USB-HDD")
 	case "fat32", "vfat32":
 		backend, err = NewVirtualFAT32Backend(imgPath)
+	case "dir_fat32", "folder_fat32":
+		backend, err = NewVirtualFAT32DirBackend(imgPath)
+	case "dir_exfat", "folder_exfat", "exfat":
+		backend, err = NewVirtualExFATDirBackend(imgPath)
+	case "ventoy", "vventoy":
+		backend, err = NewVirtualVentoyBackend(imgPath, ventoyDir)
 	default:
-		return nil, fmt.Errorf("invalid lun mode %q (expected dvd|disk|fat32)", mode)
+		return nil, fmt.Errorf("invalid lun mode %q (expected dvd|disk|fat32|dir_fat32|dir_exfat|ventoy)", mode)
 	}
 	if err != nil {
 		return nil, err
@@ -150,39 +156,8 @@ func buildStrings() []byte {
 }
 
 // ==================== Raw Syscall & Process Hardening Helpers ====================
-
-func rawBulkRead(fd int, buf []byte) (int, error) {
-	var ptr uintptr
-	var zero byte
-	if len(buf) > 0 {
-		ptr = uintptr(unsafe.Pointer(&buf[0]))
-	} else {
-		ptr = uintptr(unsafe.Pointer(&zero))
-	}
-	n, _, errno := syscall.Syscall(syscall.SYS_READ, uintptr(fd), ptr, uintptr(len(buf)))
-	if errno == 0 {
-		return int(n), nil
-	}
-	return -1, errno
-}
-
-func rawBulkWrite(fd int, buf []byte) (int, error) {
-	var ptr uintptr
-	var zero byte
-	if len(buf) > 0 {
-		ptr = uintptr(unsafe.Pointer(&buf[0]))
-	} else {
-		ptr = uintptr(unsafe.Pointer(&zero))
-	}
-	// Never blindly retry EINTR on FunctionFS Bulk-IN: kernel ffs_epfile_io dequeues
-	// the in-flight USB request on signal interruption, so retrying from offset 0 would
-	// corrupt the host stream. Keep async preemption disabled (GODEBUG=asyncpreemptoff=1).
-	n, _, errno := syscall.Syscall(syscall.SYS_WRITE, uintptr(fd), ptr, uintptr(len(buf)))
-	if errno == 0 {
-		return int(n), nil
-	}
-	return -1, errno
-}
+// Note: rawBulkRead and rawBulkWrite live in sigurg_linux.go (with per-syscall
+// rt_sigprocmask SIGURG masking) and sigurg_other.go.
 
 func writeBulkAll(fd int, buf []byte) error {
 	if len(buf) == 0 {
@@ -367,15 +342,27 @@ func main() {
 	ffsDir := flag.String("ffs", "/dev/usb-ffs/ghostport", "FunctionFS mountpoint directory")
 	readyFile := flag.String("ready-file", "", "Optional path written with READY once FunctionFS descriptors are registered")
 	inspectISO := flag.String("inspect-iso", "", "Inspect an ISO image for Zero-Copy FAT32 compatibility and exit")
+	ventoyDir := flag.String("ventoy-dir", "/data/adb/ghostport/ventoy", "Directory holding Ventoy boot.img, core.img, and ventoy.disk.img")
+	installVentoy := flag.String("install-ventoy", "", "Install official Ventoy payload into --ventoy-dir from 'auto' (GitHub) or local .tar.gz/.zip and exit")
 	hidMode := flag.String("hid-mode", "", "Precision HID mode: ptp (Windows Precision Touchpad) or apple (Apple Magic Trackpad 2)")
 	streamPort := flag.Int("stream-port", 22293, "Loopback TCP port for 36-byte binary HID frames")
 	tokenFile := flag.String("token-file", "", "Path to RPC authentication token file for HID stream server")
 	verbose := flag.Bool("v", false, "Verbose SCSI/EP0/HID logging")
 	var lunsRaw lunFlags
-	flag.Var(&lunsRaw, "lun", "LUN spec <idx>:<dvd|disk|fat32>:<ro|rw>:<path> (repeatable)")
+	flag.Var(&lunsRaw, "lun", "LUN spec <idx>:<dvd|disk|fat32|dir_fat32|dir_exfat|ventoy>:<ro|rw>:<path> (repeatable)")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	if *installVentoy != "" {
+		ver, err := InstallVentoyPayload(*installVentoy, *ventoyDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("OK version=%s dir=%s\n", ver, *ventoyDir)
+		os.Exit(0)
+	}
 
 	if *inspectISO != "" {
 		v, err := NewVirtualFAT32Backend(*inspectISO)
@@ -405,7 +392,7 @@ func main() {
 	maxIdx := 0
 	parsed := make(map[int]*lunUnit)
 	for _, sp := range lunsRaw {
-		u, err := openLunSpec(sp)
+		u, err := openLunSpec(sp, *ventoyDir)
 		if err != nil {
 			log.Fatalf("lun error: %v", err)
 		}
@@ -491,9 +478,6 @@ func main() {
 	log.Printf("Received signal %v; shutting down GhostPort storage engine...", sig)
 	eng.stopping.Store(true)
 	eng.setEnabled(false)
-	_ = syscall.Close(epInFd)
-	_ = syscall.Close(epOutFd)
-	_ = syscall.Close(ep0Fd)
 	if *readyFile != "" {
 		_ = os.Remove(*readyFile)
 	}

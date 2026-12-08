@@ -41,6 +41,9 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -55,6 +58,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final int REQ_PICK_IMAGE = 1001;
     private static final int REQ_PICK_DIR = 1002;
+    private static final int REQ_PICK_VENTOY_ARCHIVE = 1003;
 
     private static final String PREFS_NAME = "ghostport_prefs";
     private static final String PREF_LANG = "lang";
@@ -396,6 +400,8 @@ public final class MainActivity extends Activity {
             st.put("usb_speed", "hs");
             st.put("storage_engine", "ghostport-engine (vFAT32)");
             st.put("luns", luns);
+            st.put("ventoy_ready", true);
+            st.put("ventoy_version", "1.1.19");
             st.put("image_dirs", dirs);
             st.put("default_image_dir", "/sdcard/GhostPort");
             st.put("scan_recursive", true);
@@ -428,9 +434,9 @@ public final class MainActivity extends Activity {
             mDefaultImageDir = "/sdcard/GhostPort";
             mScanRecursive = true;
             mSelectedHidMode = "ptp";
-            mLastLogs = "[GhostPort v1.0.0] ffs.ghostport ready (vFAT32 zero-copy, USB 2.0 HS)\n"
-                    + "[GhostPort v1.0.0] ffs.gphid ready (Win Precision 5F, 1000Hz)\n"
-                    + "[GhostPort v1.0.0] LUN0 mounted: Win11_24H2_x64.iso (5.42 GB)";
+            mLastLogs = "[GhostPort v1.1.0] ffs.ghostport ready (vFAT32/exFAT/Ventoy zero-copy, USB 2.0 HS)\n"
+                    + "[GhostPort v1.1.0] ffs.gphid ready (Win Precision 5F, 1000Hz)\n"
+                    + "[GhostPort v1.1.0] LUN0 mounted: Win11_24H2_x64.iso (5.42 GB)";
         } catch (Exception ignored) {
         }
     }
@@ -743,8 +749,10 @@ public final class MainActivity extends Activity {
             String dm = first != null
                     ? first.optString("drive_mode", first.optBoolean("cdrom", false) ? "dvd" : "hdd")
                     : "hdd";
-            String dmShort = "fat32".equals(dm) ? "FAT32"
-                    : ("dvd".equals(dm) ? "DVD" : getString(R.string.boot_type_disk));
+            String dmShort = "ventoy".equals(dm) ? "Ventoy"
+                    : ("dir_exfat".equals(dm) ? "exFAT"
+                    : ("dir_fat32".equals(dm) || "fat32".equals(dm) ? "FAT32"
+                    : ("dvd".equals(dm) ? "DVD" : getString(R.string.boot_type_disk))));
             String base = lunCount > 1
                     ? getString(R.string.status_mounted_n, lunCount)
                     : (dmShort + " · " + spd);
@@ -836,11 +844,14 @@ public final class MainActivity extends Activity {
             if (activeCount == 1) {
                 JSONObject lm = activeLuns.optJSONObject(0);
                 String name = lm != null ? lm.optString("name", "") : "";
+                String pathStr = lm != null ? lm.optString("path", "") : "";
                 long size = lm != null ? lm.optLong("size", 0) : 0;
+                boolean isDir = lm != null && lm.optBoolean("is_dir", false);
                 String dm = lm != null
                         ? lm.optString("drive_mode", lm.optBoolean("cdrom", false) ? "dvd" : "hdd")
                         : "hdd";
                 boolean ro = lm == null || lm.optBoolean("ro", true);
+                boolean isDirMode = isDir || "ventoy".equals(dm) || "dir_exfat".equals(dm) || "dir_fat32".equals(dm);
 
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -851,7 +862,7 @@ public final class MainActivity extends Activity {
                 col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                 TextView t1 = new TextView(this);
-                t1.setText(name);
+                t1.setText(isDirMode && !pathStr.isEmpty() ? pathStr : name);
                 t1.setTextColor(C_TEXT);
                 t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
                 t1.setTypeface(Typeface.DEFAULT_BOLD);
@@ -860,7 +871,8 @@ public final class MainActivity extends Activity {
                 col.addView(t1);
 
                 TextView t2 = new TextView(this);
-                t2.setText(formatDriveModeLabel(dm, ro) + " · " + spdText + stratText + " · " + formatSize(size));
+                t2.setText(formatDriveModeLabel(dm, ro) + " · " + spdText + stratText
+                        + (isDirMode ? "" : (" · " + formatSize(size))));
                 t2.setTextColor(C_GREEN);
                 t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
                 t2.setPadding(0, dp(3), 0, 0);
@@ -897,8 +909,11 @@ public final class MainActivity extends Activity {
                     if (lm == null) continue;
                     final int lun = lm.optInt("lun", i);
                     String name = lm.optString("name", "");
+                    String pathStr = lm.optString("path", "");
+                    boolean isDir = lm.optBoolean("is_dir", false);
                     String dm = lm.optString("drive_mode", lm.optBoolean("cdrom", false) ? "dvd" : "hdd");
                     boolean ro = lm.optBoolean("ro", true);
+                    boolean isDirMode = isDir || "ventoy".equals(dm) || "dir_exfat".equals(dm) || "dir_fat32".equals(dm);
 
                     LinearLayout r = new LinearLayout(this);
                     r.setOrientation(LinearLayout.HORIZONTAL);
@@ -910,7 +925,7 @@ public final class MainActivity extends Activity {
                     c.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                     TextView t1 = new TextView(this);
-                    t1.setText("LUN " + lun + " · " + name);
+                    t1.setText("LUN " + lun + " · " + (isDirMode && !pathStr.isEmpty() ? pathStr : name));
                     t1.setTextColor(C_TEXT);
                     t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
                     t1.setTypeface(Typeface.DEFAULT_BOLD);
@@ -919,7 +934,8 @@ public final class MainActivity extends Activity {
                     c.addView(t1);
 
                     TextView t2 = new TextView(this);
-                    t2.setText(formatDriveModeLabel(dm, ro) + " · " + formatSize(lm.optLong("size", 0)));
+                    t2.setText(formatDriveModeLabel(dm, ro)
+                            + (isDirMode ? "" : (" · " + formatSize(lm.optLong("size", 0)))));
                     t2.setTextColor(C_MUTED);
                     t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
                     c.addView(t2);
@@ -933,6 +949,93 @@ public final class MainActivity extends Activity {
             }
             mContentHost.addView(activeCard);
         }
+
+        // 1.5 Quick Zero-Copy Cards: Virtual Ventoy & Map Any Folder (exFAT / FAT32)
+        boolean ventoyReady = mLastStatus.optBoolean("ventoy_ready", false);
+        String ventoyVer = mLastStatus.optString("ventoy_version", "");
+
+        LinearLayout featureRow = new LinearLayout(this);
+        featureRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams frlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        frlp.bottomMargin = dp(12);
+        featureRow.setLayoutParams(frlp);
+
+        // Card A: Virtual Ventoy
+        LinearLayout ventoyCard = new LinearLayout(this);
+        ventoyCard.setOrientation(LinearLayout.VERTICAL);
+        ventoyCard.setBackground(makeRounded(C_SURFACE, dp(14), dp(1), ventoyReady ? C_CYAN_BORDER : C_BORDER));
+        ventoyCard.setPadding(dp(13), dp(12), dp(13), dp(12));
+        LinearLayout.LayoutParams vclp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        vclp.rightMargin = dp(8);
+        ventoyCard.setLayoutParams(vclp);
+
+        TextView vBadge = new TextView(this);
+        vBadge.setText(ventoyReady
+                ? getString(R.string.ventoy_badge_ready, ventoyVer.isEmpty() ? "1.1" : ventoyVer)
+                : getString(R.string.ventoy_badge_setup));
+        vBadge.setTextColor(ventoyReady ? C_GREEN : C_AMBER);
+        vBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        vBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        vBadge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        vBadge.setBackground(makeRounded(ventoyReady ? C_GREEN_BG : C_AMBER_BG, dp(10), 0, 0));
+        vBadge.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ventoyCard.addView(vBadge);
+
+        TextView vTitle = new TextView(this);
+        vTitle.setText(getString(R.string.card_ventoy_title));
+        vTitle.setTextColor(C_TEXT);
+        vTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        vTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        vTitle.setPadding(0, dp(7), 0, dp(2));
+        ventoyCard.addView(vTitle);
+
+        TextView vSub = new TextView(this);
+        vSub.setText(getString(R.string.card_ventoy_sub));
+        vSub.setTextColor(C_MUTED);
+        vSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        ventoyCard.addView(vSub);
+
+        ventoyCard.setOnClickListener(v -> showVentoyDialog(null));
+        featureRow.addView(ventoyCard);
+
+        // Card B: Map Any Folder as Virtual exFAT / FAT32
+        LinearLayout folderCard = new LinearLayout(this);
+        folderCard.setOrientation(LinearLayout.VERTICAL);
+        folderCard.setBackground(makeRounded(C_SURFACE, dp(14), dp(1), C_BORDER));
+        folderCard.setPadding(dp(13), dp(12), dp(13), dp(12));
+        folderCard.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        TextView fBadge = new TextView(this);
+        fBadge.setText("exFAT · FAT32");
+        fBadge.setTextColor(C_CYAN);
+        fBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        fBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        fBadge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        fBadge.setBackground(makeRounded(C_CYAN_BG, dp(10), 0, 0));
+        fBadge.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        folderCard.addView(fBadge);
+
+        TextView fTitle = new TextView(this);
+        fTitle.setText(getString(R.string.card_folder_title));
+        fTitle.setTextColor(C_TEXT);
+        fTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        fTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fTitle.setPadding(0, dp(7), 0, dp(2));
+        folderCard.addView(fTitle);
+
+        TextView fSub = new TextView(this);
+        fSub.setText(getString(R.string.card_folder_sub));
+        fSub.setTextColor(C_MUTED);
+        fSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        folderCard.addView(fSub);
+
+        folderCard.setOnClickListener(v -> showMapFolderDialog(null));
+        featureRow.addView(folderCard);
+
+        mContentHost.addView(featureRow);
 
         // 2. Local Images Header (Title + Dirs + Add)
         LinearLayout listHdr = new LinearLayout(this);
@@ -2436,6 +2539,378 @@ public final class MainActivity extends Activity {
         return sw;
     }
 
+    private interface FolderPickCallback {
+        void onPicked(String dirPath);
+    }
+
+    private String pickSmartDefaultIsoFolder() {
+        // Prefer first directory that already holds a scanned ISO/IMG file; otherwise mDefaultImageDir
+        if (mLastImages != null && mLastImages.length() > 0) {
+            for (int i = 0; i < mLastImages.length(); i++) {
+                JSONObject img = mLastImages.optJSONObject(i);
+                if (img != null) {
+                    String d = img.optString("dir", "");
+                    if (!d.isEmpty()) return d;
+                }
+            }
+        }
+        return (mDefaultImageDir != null && !mDefaultImageDir.isEmpty()) ? mDefaultImageDir : "/sdcard/GhostPort";
+    }
+
+    private void showVentoyDialog(final String overrideFolder) {
+        final boolean ventoyReady = mLastStatus.optBoolean("ventoy_ready", false);
+        final String ventoyVer = mLastStatus.optString("ventoy_version", "");
+        final String[] selectedDir = new String[]{
+                (overrideFolder != null && !overrideFolder.isEmpty()) ? overrideFolder : pickSmartDefaultIsoFolder()
+        };
+        final boolean[] usb3Enabled = new boolean[]{false};
+        final boolean[] compositeEnabled = new boolean[]{false};
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(6));
+        sv.addView(box);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+
+        // 1. Official Ventoy Core Status Banner + Download / Import Controls
+        LinearLayout coreBox = new LinearLayout(this);
+        coreBox.setOrientation(LinearLayout.VERTICAL);
+        coreBox.setBackground(makeRounded(
+                ventoyReady ? C_GREEN_BG : C_AMBER_BG, dp(11), dp(1),
+                ventoyReady ? C_GREEN_BORDER : C_AMBER_BORDER));
+        coreBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cblp.bottomMargin = dp(12);
+        coreBox.setLayoutParams(cblp);
+
+        TextView coreStatus = new TextView(this);
+        coreStatus.setText(ventoyReady
+                ? getString(R.string.ventoy_core_ready, ventoyVer.isEmpty() ? "1.1" : ventoyVer)
+                : getString(R.string.ventoy_core_missing));
+        coreStatus.setTextColor(ventoyReady ? C_GREEN : C_TEXT);
+        coreStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        coreStatus.setTypeface(Typeface.DEFAULT_BOLD);
+        coreBox.addView(coreStatus);
+
+        LinearLayout coreBtns = new LinearLayout(this);
+        coreBtns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.topMargin = dp(8);
+        coreBtns.setLayoutParams(btnRowLp);
+
+        TextView btnDl = makeActionBtn(
+                getString(ventoyReady ? R.string.ventoy_btn_update : R.string.ventoy_btn_download),
+                ventoyReady ? C_SURFACE : C_CYAN,
+                ventoyReady ? C_CYAN : C_WHITE,
+                ventoyReady ? C_CYAN_BORDER : C_CYAN);
+        LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        dlLp.rightMargin = dp(6);
+        btnDl.setLayoutParams(dlLp);
+        btnDl.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            runAction(getString(R.string.toast_ventoy_installing), () -> mClient.installVentoy("auto"));
+        });
+        coreBtns.addView(btnDl);
+
+        TextView btnImp = makeActionBtn(getString(R.string.ventoy_btn_import), C_SURFACE, C_TEXT, C_BORDER_STRONG);
+        btnImp.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btnImp.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            openVentoyArchivePicker();
+        });
+        coreBtns.addView(btnImp);
+        coreBox.addView(coreBtns);
+        box.addView(coreBox);
+
+        // 2. Target ISO Folder Selector
+        TextView dirLbl = new TextView(this);
+        dirLbl.setText(getString(R.string.ventoy_iso_folder));
+        dirLbl.setTextColor(C_MUTED);
+        dirLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        dirLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        dirLbl.setPadding(0, 0, 0, dp(6));
+        box.addView(dirLbl);
+
+        LinearLayout dirBox = new LinearLayout(this);
+        dirBox.setOrientation(LinearLayout.HORIZONTAL);
+        dirBox.setGravity(Gravity.CENTER_VERTICAL);
+        dirBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER_STRONG));
+        dirBox.setPadding(dp(12), dp(9), dp(8), dp(9));
+
+        final TextView dirPathTv = new TextView(this);
+        dirPathTv.setText(selectedDir[0]);
+        dirPathTv.setTextColor(C_TEXT);
+        dirPathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dirPathTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        dirPathTv.setSingleLine(true);
+        dirPathTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        dirPathTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dirBox.addView(dirPathTv);
+
+        TextView btnChoose = makePill(getString(R.string.action_choose_folder), C_CYAN_BG, C_CYAN);
+        btnChoose.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showRootFolderBrowserDialog(selectedDir[0], picked -> showVentoyDialog(picked));
+        });
+        dirBox.addView(btnChoose);
+        box.addView(dirBox);
+
+        addQuickFolderChips(box, selectedDir, dirPathTv);
+
+        // 3. Clean Options
+        LinearLayout optBox = new LinearLayout(this);
+        optBox.setOrientation(LinearLayout.VERTICAL);
+        optBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER));
+        optBox.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        olp.topMargin = dp(10);
+        optBox.setLayoutParams(olp);
+
+        addDialogSwitch(optBox,
+                getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
+                usb3Enabled[0], v -> usb3Enabled[0] = v);
+        addDialogSwitch(optBox,
+                getString(R.string.adv_composite_title), getString(R.string.adv_composite_desc),
+                compositeEnabled[0], v -> compositeEnabled[0] = v);
+        box.addView(optBox);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.card_ventoy_title))
+                .setView(sv)
+                .setPositiveButton(getString(R.string.ventoy_launch_btn), (d, w) -> {
+                    if (!ventoyReady && !mDemoMode) {
+                        toast(getString(R.string.ventoy_install_first));
+                        return;
+                    }
+                    String strategy = compositeEnabled[0] ? "composite" : "pure";
+                    String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
+                    runAction(getString(R.string.toast_mounting),
+                            () -> mClient.mount(selectedDir[0], 0, "ventoy", true, strategy, usbSpeed, false));
+                })
+                .setNegativeButton(getString(R.string.action_cancel), null);
+        dlgRef[0] = builder.show();
+    }
+
+    private void showMapFolderDialog(final String overrideFolder) {
+        final String[] selectedDir = new String[]{
+                (overrideFolder != null && !overrideFolder.isEmpty()) ? overrideFolder : pickSmartDefaultIsoFolder()
+        };
+        final String[] selectedFs = new String[]{"dir_exfat"};
+        final boolean[] usb3Enabled = new boolean[]{false};
+        final boolean[] appendEnabled = new boolean[]{false};
+        final boolean[] compositeEnabled = new boolean[]{false};
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(6));
+        sv.addView(box);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+
+        // 1. Folder Picker Row
+        TextView dirLbl = new TextView(this);
+        dirLbl.setText(getString(R.string.folder_target_label));
+        dirLbl.setTextColor(C_MUTED);
+        dirLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        dirLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        dirLbl.setPadding(0, 0, 0, dp(6));
+        box.addView(dirLbl);
+
+        LinearLayout dirBox = new LinearLayout(this);
+        dirBox.setOrientation(LinearLayout.HORIZONTAL);
+        dirBox.setGravity(Gravity.CENTER_VERTICAL);
+        dirBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER_STRONG));
+        dirBox.setPadding(dp(12), dp(9), dp(8), dp(9));
+
+        final TextView dirPathTv = new TextView(this);
+        dirPathTv.setText(selectedDir[0]);
+        dirPathTv.setTextColor(C_TEXT);
+        dirPathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dirPathTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        dirPathTv.setSingleLine(true);
+        dirPathTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        dirPathTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dirBox.addView(dirPathTv);
+
+        TextView btnChoose = makePill(getString(R.string.action_choose_folder), C_CYAN_BG, C_CYAN);
+        btnChoose.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showRootFolderBrowserDialog(selectedDir[0], picked -> showMapFolderDialog(picked));
+        });
+        dirBox.addView(btnChoose);
+        box.addView(dirBox);
+
+        addQuickFolderChips(box, selectedDir, dirPathTv);
+
+        // 2. Filesystem Mode Cards: Virtual exFAT (Recommended) vs Virtual FAT32
+        final LinearLayout[] fsCards = new LinearLayout[2];
+        final TextView[] fsChecks = new TextView[2];
+        final String[] fsKeys = new String[]{"dir_exfat", "dir_fat32"};
+        final String[] fsTitles = new String[]{
+                getString(R.string.mode_dir_exfat_title) + "  " + getString(R.string.mode_recommended_tag),
+                getString(R.string.mode_dir_fat32_title)
+        };
+        final String[] fsDescs = new String[]{
+                getString(R.string.mode_dir_exfat_desc),
+                getString(R.string.mode_dir_fat32_desc)
+        };
+
+        final Runnable refreshFsCards = () -> {
+            for (int i = 0; i < 2; i++) {
+                boolean sel = fsKeys[i].equals(selectedFs[0]);
+                fsCards[i].setBackground(makeRounded(
+                        sel ? C_CYAN_BG : C_SURFACE_ALT, dp(10), dp(1), sel ? C_CYAN : C_BORDER));
+                fsChecks[i].setText(sel ? "●" : "○");
+                fsChecks[i].setTextColor(sel ? C_CYAN : C_MUTED);
+            }
+        };
+
+        for (int i = 0; i < 2; i++) {
+            final int idx = i;
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(12), dp(11), dp(12), dp(11));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.topMargin = (i == 0) ? dp(10) : dp(8);
+            card.setLayoutParams(clp);
+
+            TextView chk = new TextView(this);
+            chk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            chk.setPadding(0, 0, dp(10), 0);
+            card.addView(chk);
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView t1 = new TextView(this);
+            t1.setText(fsTitles[i]);
+            t1.setTextColor(C_TEXT);
+            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            t1.setTypeface(Typeface.DEFAULT_BOLD);
+            col.addView(t1);
+
+            TextView t2 = new TextView(this);
+            t2.setText(fsDescs[i]);
+            t2.setTextColor(C_MUTED);
+            t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            t2.setPadding(0, dp(2), 0, 0);
+            col.addView(t2);
+            card.addView(col);
+
+            card.setOnClickListener(v -> {
+                selectedFs[0] = fsKeys[idx];
+                refreshFsCards.run();
+            });
+            fsCards[i] = card;
+            fsChecks[i] = chk;
+            box.addView(card);
+        }
+        refreshFsCards.run();
+
+        // 3. Collapsible Advanced Options
+        final TextView advToggle = new TextView(this);
+        advToggle.setText(getString(R.string.adv_options_closed));
+        advToggle.setTextColor(C_MUTED);
+        advToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        advToggle.setTypeface(Typeface.DEFAULT_BOLD);
+        advToggle.setPadding(dp(2), dp(10), dp(2), dp(6));
+        box.addView(advToggle);
+
+        final LinearLayout advBox = new LinearLayout(this);
+        advBox.setOrientation(LinearLayout.VERTICAL);
+        advBox.setVisibility(View.GONE);
+        advBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER));
+        advBox.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+        addDialogSwitch(advBox,
+                getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
+                usb3Enabled[0], v -> usb3Enabled[0] = v);
+        addDialogSwitch(advBox,
+                getString(R.string.adv_append_title), getString(R.string.adv_append_desc),
+                appendEnabled[0], v -> appendEnabled[0] = v);
+        addDialogSwitch(advBox,
+                getString(R.string.adv_composite_title), getString(R.string.adv_composite_desc),
+                compositeEnabled[0], v -> compositeEnabled[0] = v);
+        box.addView(advBox);
+
+        advToggle.setOnClickListener(v -> {
+            boolean show = advBox.getVisibility() != View.VISIBLE;
+            advBox.setVisibility(show ? View.VISIBLE : View.GONE);
+            advToggle.setText(getString(show ? R.string.adv_options_open : R.string.adv_options_closed));
+        });
+
+        dlgRef[0] = new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.folder_dialog_title))
+                .setView(sv)
+                .setPositiveButton(getString(R.string.action_mount_folder), (d, w) -> {
+                    String strategy = compositeEnabled[0] ? "composite" : "pure";
+                    String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
+                    boolean append = appendEnabled[0];
+                    int targetLun = append ? findFirstFreeLun() : 0;
+                    runAction(getString(R.string.toast_mounting),
+                            () -> mClient.mount(selectedDir[0], targetLun, selectedFs[0], true, strategy, usbSpeed, append));
+                })
+                .setNegativeButton(getString(R.string.action_cancel), null)
+                .show();
+    }
+
+    private void addQuickFolderChips(LinearLayout parent, final String[] selectedDir, final TextView dirPathTv) {
+        List<String> presets = new ArrayList<>();
+        if (mImageDirs != null) {
+            for (int i = 0; i < mImageDirs.length(); i++) {
+                String d = mImageDirs.optString(i, "");
+                if (!d.isEmpty() && !presets.contains(d)) presets.add(d);
+            }
+        }
+        if (!presets.contains("/sdcard/Download")) presets.add("/sdcard/Download");
+        if (presets.isEmpty()) return;
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(8);
+        hsv.setLayoutParams(hlp);
+
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (final String dirPath : presets) {
+            String label = dirPath.startsWith("/sdcard/") ? dirPath.substring("/sdcard/".length()) : dirPath;
+            TextView chip = makePillBordered(label, C_SURFACE, C_MUTED, C_BORDER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(6);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                selectedDir[0] = dirPath;
+                dirPathTv.setText(dirPath);
+            });
+            chipRow.addView(chip);
+        }
+        hsv.addView(chipRow);
+        parent.addView(hsv);
+    }
+
+    private void openVentoyArchivePicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQ_PICK_VENTOY_ARCHIVE);
+        } catch (Exception e) {
+            toast(getString(R.string.toast_failed, e.getMessage() != null ? e.getMessage() : "SAF"));
+        }
+    }
+
     private void confirmDeleteImage(String path) {
         new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.delete_confirm_title))
@@ -2488,6 +2963,29 @@ public final class MainActivity extends Activity {
                 return;
             }
             addImageDirAction(dirPath, false);
+        } else if (requestCode == REQ_PICK_VENTOY_ARCHIVE && uri != null) {
+            String directPath = ImagePickerHelper.resolveToRealPath(this, uri);
+            if (directPath != null && !directPath.isEmpty()) {
+                runAction(getString(R.string.toast_ventoy_installing), () -> mClient.installVentoy(directPath));
+                return;
+            }
+            // Fallback for Android 16 Scoped Storage URIs: stage into app private cache readable by root daemon
+            runAction(getString(R.string.toast_ventoy_installing), () -> {
+                File tmp = new File(getCacheDir(), "ventoy_import.tmp");
+                try (InputStream is = getContentResolver().openInputStream(uri);
+                     FileOutputStream fos = new FileOutputStream(tmp)) {
+                    if (is == null) {
+                        return new DaemonClient.ApiResult(false, 0, null, "Unable to read selected archive");
+                    }
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = is.read(buf)) != -1) fos.write(buf, 0, n);
+                } catch (Exception e) {
+                    tmp.delete();
+                    return new DaemonClient.ApiResult(false, 0, null, e.getMessage());
+                }
+                return mClient.installVentoy(tmp.getAbsolutePath());
+            });
         }
     }
 
@@ -2621,7 +3119,7 @@ public final class MainActivity extends Activity {
         bBrowse.setLayoutParams(lp1);
         bBrowse.setOnClickListener(v -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
-            showRootFolderBrowserDialog("/sdcard");
+            showRootFolderBrowserDialog("/sdcard", null);
         });
         addRow.addView(bBrowse);
 
@@ -2661,7 +3159,7 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
-    private void showRootFolderBrowserDialog(final String startPath) {
+    private void showRootFolderBrowserDialog(final String startPath, final FolderPickCallback onPick) {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(16), dp(10), dp(16), dp(6));
@@ -2775,12 +3273,15 @@ public final class MainActivity extends Activity {
                         row.addView(info);
 
                         TextView addBtn = makePill(
-                                getString(cfg ? R.string.dirs_added : R.string.action_add),
-                                cfg ? C_GREEN_BG : C_CYAN_BG,
-                                cfg ? C_GREEN : C_CYAN);
+                                onPick != null
+                                        ? getString(R.string.action_select_this_dir)
+                                        : getString(cfg ? R.string.dirs_added : R.string.action_add),
+                                (onPick == null && cfg) ? C_GREEN_BG : C_CYAN_BG,
+                                (onPick == null && cfg) ? C_GREEN : C_CYAN);
                         addBtn.setOnClickListener(v -> {
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
-                            addImageDirAction(sp, false);
+                            if (onPick != null) onPick.onPicked(sp);
+                            else addImageDirAction(sp, false);
                         });
                         row.addView(addBtn);
 
@@ -2794,15 +3295,20 @@ public final class MainActivity extends Activity {
             });
         };
 
-        dlgRef[0] = new AlertDialog.Builder(this)
+        AlertDialog.Builder dlgBuilder = new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.dirs_browse_title))
                 .setView(root)
-                .setPositiveButton(getString(R.string.action_add_current_dir),
-                        (d, w) -> addImageDirAction(activePath[0], false))
-                .setNeutralButton(getString(R.string.action_set_default),
-                        (d, w) -> addImageDirAction(activePath[0], true))
-                .setNegativeButton(getString(R.string.action_cancel), null)
-                .show();
+                .setNegativeButton(getString(R.string.action_cancel), null);
+        if (onPick != null) {
+            dlgBuilder.setPositiveButton(getString(R.string.action_select_this_dir),
+                    (d, w) -> onPick.onPicked(activePath[0]));
+        } else {
+            dlgBuilder.setPositiveButton(getString(R.string.action_add_current_dir),
+                    (d, w) -> addImageDirAction(activePath[0], false));
+            dlgBuilder.setNeutralButton(getString(R.string.action_set_default),
+                    (d, w) -> addImageDirAction(activePath[0], true));
+        }
+        dlgRef[0] = dlgBuilder.show();
         loader[0].run();
     }
 
@@ -2965,6 +3471,9 @@ public final class MainActivity extends Activity {
     // ==================== Light-Mode UI Helpers ====================
 
     private String formatDriveModeLabel(String dm, boolean ro) {
+        if ("ventoy".equals(dm)) return getString(R.string.mode_ventoy_title);
+        if ("dir_exfat".equals(dm)) return getString(R.string.mode_dir_exfat_title);
+        if ("dir_fat32".equals(dm)) return getString(R.string.mode_dir_fat32_title);
         if ("fat32".equals(dm)) return getString(R.string.mode_fat32_title);
         if ("dvd".equals(dm)) return getString(R.string.mode_dvd_title);
         return getString(ro ? R.string.mode_ro_disk : R.string.mode_rw_disk);

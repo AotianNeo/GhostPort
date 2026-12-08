@@ -65,8 +65,8 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install dosfstools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq dosfstools
+      - name: Install dosfstools & exfatprogs
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq dosfstools exfatprogs
 
       - name: Ensure Android SDK Build-Tools 36 & Platform 36
         run: |

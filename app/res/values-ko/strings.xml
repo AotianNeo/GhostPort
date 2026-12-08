@@ -172,5 +172,32 @@
     <string name="toast_enabling_hid">가상 입력 활성화 중…</string>
     <string name="toast_disabling_hid">가상 입력 비활성화 중…</string>
     <string name="toast_restarting">서비스 재시작 중…</string>
+    <string name="toast_ventoy_installing">공식 Ventoy 코어 설치 중…</string>
     <string name="demo_banner_label">미리보기 모드</string>
+
+    <!-- 폴더 가상화 및 가상 Ventoy -->
+    <string name="card_ventoy_title">가상 Ventoy</string>
+    <string name="card_ventoy_sub">PC 부팅 시 ISO 직접 선택</string>
+    <string name="card_folder_title">폴더 매핑</string>
+    <string name="card_folder_sub">제로카피 가상 exFAT / FAT32</string>
+    <string name="ventoy_badge_ready">준비됨 · v%1$s</string>
+    <string name="ventoy_badge_setup">설치 필요</string>
+    <string name="ventoy_core_ready">Ventoy 코어 준비 완료 (v%1$s)</string>
+    <string name="ventoy_core_missing">최초 1회 공식 Ventoy 코어 다운로드 또는 가져오기 필요 (~20 MB)</string>
+    <string name="ventoy_btn_download">공식 다운로드</string>
+    <string name="ventoy_btn_update">코어 업데이트</string>
+    <string name="ventoy_btn_import">로컬 패키지 가져오기</string>
+    <string name="ventoy_iso_folder">ISO 폴더 (파티션 1 · 가상 exFAT)</string>
+    <string name="ventoy_launch_btn">가상 Ventoy 시작</string>
+    <string name="ventoy_install_first">먼저 위의 공식 Ventoy 코어를 설치하세요</string>
+    <string name="folder_dialog_title">폴더를 가상 USB 드라이브로 매핑</string>
+    <string name="folder_target_label">대상 폴더</string>
+    <string name="action_choose_folder">폴더 선택</string>
+    <string name="action_select_this_dir">이 폴더 선택</string>
+    <string name="mode_dir_exfat_title">가상 exFAT</string>
+    <string name="mode_dir_exfat_desc">제로카피 매핑, 4 GB 이상 파일 지원 (Win / macOS / Linux)</string>
+    <string name="mode_dir_fat32_title">가상 FAT32</string>
+    <string name="mode_dir_fat32_desc">UEFI 및 구형 PC 호환성 최우선 (단일 파일 4 GB 미만)</string>
+    <string name="mode_ventoy_title">가상 Ventoy</string>
+    <string name="action_mount_folder">폴더 마운트</string>
 </resources>

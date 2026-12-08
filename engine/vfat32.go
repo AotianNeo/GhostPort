@@ -33,9 +33,10 @@ const (
 type vfatRunKind uint8
 
 const (
-	runDir    vfatRunKind = 1 // backed by v.dirData[bufOff..]
-	runInline vfatRunKind = 2 // backed by v.inlineData[bufOff..]
-	runISO    vfatRunKind = 3 // backed directly by backing ISO at isoOff (or -1 for sparse zeros)
+	runDir      vfatRunKind = 1 // backed by v.dirData[bufOff..]
+	runInline   vfatRunKind = 2 // backed by v.inlineData[bufOff..]
+	runISO      vfatRunKind = 3 // backed directly by backing ISO at isoOff (or -1 for sparse zeros)
+	runHostFile vfatRunKind = 4 // backed directly by hostPool file at FileIdx
 )
 
 // vfatRun maps a contiguous range of FAT32 clusters [StartClus, StartClus+NumClus-1].
@@ -46,13 +47,18 @@ type vfatRun struct {
 	NumClus   uint32
 	Kind      vfatRunKind
 	BufOff    int64 // offset into dirData, inlineData, or backing ISO (-1 = zero fill)
+	FileIdx   int   // HostFilePool index when Kind == runHostFile
 	ChainEnd  bool  // true if StartClus+NumClus-1 is the end of its FAT chain
 }
 
 type VirtualFAT32Backend struct {
-	backing *CachedFileBackend
-	tree    *ISOTree
+	backing  *CachedFileBackend
+	tree     *ISOTree
+	hostPool *HostFilePool
+	modeDesc string
 
+	secPerClus    uint32
+	clusterBytes  int64
 	volLabel      [11]byte
 	totalSectors  uint64 // full virtual disk sectors (MBR + partition)
 	partSectors   uint32
@@ -81,16 +87,72 @@ func NewVirtualFAT32Backend(isoPath string) (*VirtualFAT32Backend, error) {
 	}
 	if tree.MaxFileSize > vfatMaxFileSize {
 		_ = backing.Close()
-		return nil, fmt.Errorf("ISO 含单个 >=4GB 文件 (%d 字节)，超过 FAT32 单文件上限，请改用 DVD-ROM 光驱模式", tree.MaxFileSize)
+		return nil, fmt.Errorf("ISO 含单个 >=4GB 文件 (%d 字节)，超过 FAT32 单文件上限，请改用 DVD-ROM 光驱或虚拟 exFAT 模式", tree.MaxFileSize)
 	}
 
 	v := &VirtualFAT32Backend{
-		backing: backing,
-		tree:    tree,
+		backing:      backing,
+		tree:         tree,
+		modeDesc:     "FAT32-ISO(" + tree.Format + ")",
+		secPerClus:   vfatSecPerClus,
+		clusterBytes: vfatClusterBytes,
 	}
 	v.volLabel = formatFatLabel(tree.VolumeLabel)
 	if err := v.buildLayout(); err != nil {
 		_ = backing.Close()
+		return nil, err
+	}
+	return v, nil
+}
+
+// NewVirtualFAT32DirBackend maps ANY local directory zero-copy as a standard MBR + FAT32 USB drive.
+// Uses 4 KiB clusters (SecPerClus=8) supporting up to 1 TiB folders and files < 4 GiB.
+func NewVirtualFAT32DirBackend(dirPath string) (*VirtualFAT32Backend, error) {
+	ht, err := ScanHostDir(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	if ht.MaxFileSize > vfatMaxFileSize {
+		return nil, fmt.Errorf("文件夹含单个 >=4GB 文件 (%d 字节)，超过 FAT32 单文件上限，请改用虚拟 exFAT 模式", ht.MaxFileSize)
+	}
+
+	// Adapt HostTree to ISONode tree so we reuse 100% of the battle-tested FAT32 synthesizer!
+	var convert func(h *HostNode) *ISONode
+	convert = func(h *HostNode) *ISONode {
+		n := &ISONode{
+			Name:  h.Name,
+			IsDir: h.IsDir,
+			Size:  uint64(h.Size),
+		}
+		if !h.IsDir {
+			// Store FileIdx in Extents[0].ISOOffset (tagged via hostPool != nil)
+			n.Extents = []ISOExtent{{ISOOffset: int64(h.FileIdx), Length: uint64(h.Size)}}
+		}
+		for _, ch := range h.Children {
+			n.Children = append(n.Children, convert(ch))
+		}
+		return n
+	}
+
+	isoTree := &ISOTree{
+		Format:      "DIR",
+		VolumeLabel: ht.VolumeLabel,
+		Root:        convert(ht.Root),
+		FileCount:   ht.FileCount,
+		DirCount:    ht.DirCount,
+		MaxFileSize: uint64(ht.MaxFileSize),
+	}
+	pool := NewHostFilePool(ht.Files)
+	v := &VirtualFAT32Backend{
+		tree:         isoTree,
+		hostPool:     pool,
+		modeDesc:     "FAT32-DIR",
+		secPerClus:   8, // 4 KiB clusters for host directories
+		clusterBytes: 4096,
+	}
+	v.volLabel = formatFatLabel(ht.VolumeLabel)
+	if err := v.buildLayout(); err != nil {
+		_ = pool.Close()
 		return nil, err
 	}
 	return v, nil
@@ -101,9 +163,17 @@ func (v *VirtualFAT32Backend) NumBlocks() uint64 { return v.totalSectors }
 func (v *VirtualFAT32Backend) TotalBytes() int64 { return int64(v.totalSectors) * vfatBytesPerSec }
 func (v *VirtualFAT32Backend) ReadOnly() bool    { return true }
 func (v *VirtualFAT32Backend) IsOptical() bool   { return false }
-func (v *VirtualFAT32Backend) ModeName() string  { return "FAT32-ISO(" + v.tree.Format + ")" }
+func (v *VirtualFAT32Backend) ModeName() string  { return v.modeDesc }
 func (v *VirtualFAT32Backend) Sync() error       { return nil }
-func (v *VirtualFAT32Backend) Close() error      { return v.backing.Close() }
+func (v *VirtualFAT32Backend) Close() error {
+	if v.backing != nil {
+		return v.backing.Close()
+	}
+	if v.hostPool != nil {
+		return v.hostPool.Close()
+	}
+	return nil
+}
 
 func (v *VirtualFAT32Backend) WriteAt(_ []byte, _ int64) (int, error) {
 	return 0, syscall.EROFS
@@ -154,14 +224,15 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 			entryCount += lfnSlots + 1
 		}
 		byteLen := entryCount * 32
-		numClus := uint32((byteLen + vfatClusterBytes - 1) / vfatClusterBytes)
+		clusSz := int(v.clusterBytes)
+		numClus := uint32((byteLen + clusSz - 1) / clusSz)
 		if numClus == 0 {
 			numClus = 1
 		}
 		db.numClus = numClus
 
 		dirBufOff := int64(len(v.dirData))
-		v.dirData = append(v.dirData, make([]byte, int(numClus)*vfatClusterBytes)...)
+		v.dirData = append(v.dirData, make([]byte, int(numClus)*clusSz)...)
 		v.runs = append(v.runs, vfatRun{
 			StartClus: nextClus,
 			NumClus:   numClus,
@@ -184,19 +255,34 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 	}
 	collectDirs(v.tree.Root, 0)
 
-	// Phase B: allocate clusters for every file (zero-copy ISO extents or tiny UDF inline)
+	// Phase B: allocate clusters for every file (zero-copy ISO extents, host directory files, or tiny UDF inline)
+	clusSzU64 := uint64(v.clusterBytes)
+	clusSzInt := int(v.clusterBytes)
 	for _, f := range allFiles {
 		if f.Size == 0 {
 			fileStartClus[f] = 0
 			continue
 		}
+		if v.hostPool != nil && len(f.Extents) > 0 {
+			numClus := uint32((f.Size + clusSzU64 - 1) / clusSzU64)
+			fileStartClus[f] = nextClus
+			v.runs = append(v.runs, vfatRun{
+				StartClus: nextClus,
+				NumClus:   numClus,
+				Kind:      runHostFile,
+				FileIdx:   int(f.Extents[0].ISOOffset),
+				ChainEnd:  true,
+			})
+			nextClus += numClus
+			continue
+		}
 		if len(f.InlineData) > 0 {
-			numClus := uint32((len(f.InlineData) + vfatClusterBytes - 1) / vfatClusterBytes)
+			numClus := uint32((len(f.InlineData) + clusSzInt - 1) / clusSzInt)
 			if numClus == 0 {
 				numClus = 1
 			}
 			inOff := int64(len(v.inlineData))
-			padded := make([]byte, int(numClus)*vfatClusterBytes)
+			padded := make([]byte, int(numClus)*clusSzInt)
 			copy(padded, f.InlineData)
 			v.inlineData = append(v.inlineData, padded...)
 			fileStartClus[f] = nextClus
@@ -213,13 +299,13 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 
 		// Regular ISO extent-backed file
 		fileStartClus[f] = nextClus
-		totalClusNeeded := uint32((f.Size + vfatClusterBytes - 1) / vfatClusterBytes)
+		totalClusNeeded := uint32((f.Size + clusSzU64 - 1) / clusSzU64)
 		var assigned uint32
 		for idx, ext := range f.Extents {
 			if assigned >= totalClusNeeded {
 				break
 			}
-			extClus := uint32((ext.Length + vfatClusterBytes - 1) / vfatClusterBytes)
+			extClus := uint32((ext.Length + clusSzU64 - 1) / clusSzU64)
 			if extClus == 0 {
 				continue
 			}
@@ -259,7 +345,7 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 	for _, db := range dirs {
 		// Find the backing slice in v.dirData
 		idx := sort.Search(len(v.runs), func(i int) bool { return v.runs[i].StartClus >= db.startClus })
-		buf := v.dirData[v.runs[idx].BufOff : v.runs[idx].BufOff+int64(db.numClus)*vfatClusterBytes]
+		buf := v.dirData[v.runs[idx].BufOff : v.runs[idx].BufOff+int64(db.numClus)*v.clusterBytes]
 		off := 0
 
 		if db.node == v.tree.Root {
@@ -312,7 +398,7 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 	// FAT entries = totalClusters + 2 (clusters 0 & 1 reserved)
 	fatEntries := uint64(totalClusters) + 2
 	v.fatSectors = uint32((fatEntries*4 + vfatBytesPerSec - 1) / vfatBytesPerSec)
-	dataSecs := uint64(totalClusters) * vfatSecPerClus
+	dataSecs := uint64(totalClusters) * uint64(v.secPerClus)
 	partSecs := uint64(vfatReservedSecs) + uint64(vfatNumFATs)*uint64(v.fatSectors) + dataSecs
 	if partSecs > 0xFFFFFFFF {
 		return fmt.Errorf("virtual FAT32 partition exceeds 32-bit sector limit")
@@ -361,7 +447,7 @@ func (v *VirtualFAT32Backend) buildVBR(hasBootmgr bool) {
 	b[2] = 0x90
 	copy(b[3:11], "MSDOS5.0")
 	binary.LittleEndian.PutUint16(b[11:13], vfatBytesPerSec)
-	b[13] = vfatSecPerClus
+	b[13] = byte(v.secPerClus)
 	binary.LittleEndian.PutUint16(b[14:16], vfatReservedSecs)
 	b[16] = vfatNumFATs
 	// RootEntCnt (17..18) = 0, TotSec16 (19..20) = 0 for FAT32
@@ -457,12 +543,12 @@ func (v *VirtualFAT32Backend) ReadAt(buf []byte, off int64) (int, error) {
 			return len(buf), nil
 		}
 
-		// Fast path: Data Area (zero-copy direct read across contiguous ISO/dir runs!)
+		// Fast path: Data Area (zero-copy direct read across contiguous ISO/dir/host runs!)
 		dataStartByte := int64(v.dataStartLBA) * vfatBytesPerSec
 		if curOff >= dataStartByte {
 			dataRel := curOff - dataStartByte
-			clus := uint32(dataRel/vfatClusterBytes) + 2
-			inClus := int64(dataRel % vfatClusterBytes)
+			clus := uint32(dataRel/v.clusterBytes) + 2
+			inClus := int64(dataRel % v.clusterBytes)
 			remain := len(buf) - done
 
 			idx := sort.Search(len(v.runs), func(i int) bool { return v.runs[i].StartClus > clus }) - 1
@@ -470,7 +556,7 @@ func (v *VirtualFAT32Backend) ReadAt(buf []byte, off int64) (int, error) {
 				// Unallocated free space -> zero fill up to next run or end
 				zeroLen := remain
 				if idx+1 < len(v.runs) {
-					nextByte := int64(v.runs[idx+1].StartClus-2) * vfatClusterBytes
+					nextByte := int64(v.runs[idx+1].StartClus-2) * v.clusterBytes
 					if gap := nextByte - dataRel; gap < int64(zeroLen) {
 						zeroLen = int(gap)
 					}
@@ -481,8 +567,8 @@ func (v *VirtualFAT32Backend) ReadAt(buf []byte, off int64) (int, error) {
 			}
 
 			r := v.runs[idx]
-			offInRun := int64(clus-r.StartClus)*vfatClusterBytes + inClus
-			runAvail := int64(r.NumClus)*vfatClusterBytes - offInRun
+			offInRun := int64(clus-r.StartClus)*v.clusterBytes + inClus
+			runAvail := int64(r.NumClus)*v.clusterBytes - offInRun
 			chunk := remain
 			if int64(chunk) > runAvail {
 				chunk = int(runAvail)
@@ -500,6 +586,10 @@ func (v *VirtualFAT32Backend) ReadAt(buf []byte, off int64) (int, error) {
 					if _, err := v.backing.ReadAt(buf[done:done+chunk], r.BufOff+offInRun); err != nil {
 						return done, err
 					}
+				}
+			case runHostFile:
+				if _, err := v.hostPool.ReadFileAt(r.FileIdx, buf[done:done+chunk], offInRun); err != nil {
+					return done, err
 				}
 			}
 			done += chunk
