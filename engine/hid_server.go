@@ -495,8 +495,8 @@ func (h *hidEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint1
 			reportType := byte(wValue >> 8)
 			reportID := byte(wValue & 0xFF)
 			if data, ok := h.profile.HandleGetReport(reportType, reportID, wLength); ok {
-				if h.verbose {
-					log.Printf("[hid-ep0] GET_REPORT(type=%d id=0x%02x reqLen=%d -> %d bytes)", reportType, reportID, wLength, len(data))
+				if h.verbose || reportType == hidReportTypeFeature {
+					log.Printf("[hid-ep0] GET_REPORT(type=%d id=0x%02x reqLen=%d -> %dB data=%x)", reportType, reportID, wLength, len(data), data)
 				}
 				h.writeEp0In(data, wLength)
 				return
@@ -795,13 +795,6 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 	eng.stopping.Store(true)
 	eng.enabled.Store(false)
 	_ = ln.Close()
-	eng.clientMu.Lock()
-	if eng.activeConn != nil {
-		_ = eng.activeConn.Close()
-	}
-	eng.clientMu.Unlock()
-	_ = syscall.Close(epInFd)
-	_ = syscall.Close(ep0Fd)
 	if readyFile != "" {
 		_ = os.Remove(readyFile)
 	}

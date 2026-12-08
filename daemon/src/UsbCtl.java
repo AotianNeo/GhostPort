@@ -1439,6 +1439,9 @@ public final class UsbCtl {
             deletePathSilent(HID_READY_PATH);
             if (unmountFs && isPathMounted(FFS_HID_MNT_DIR)) {
                 execQuiet("/system/bin/umount", FFS_HID_MNT_DIR);
+                if (isPathMounted(FFS_HID_MNT_DIR)) {
+                    execQuiet("/system/bin/umount", "-l", FFS_HID_MNT_DIR);
+                }
             }
         } catch (Throwable t) {
             log("stopFfsHidEngine note: " + t);

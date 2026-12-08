@@ -262,22 +262,42 @@ func TestAppleMagicTrackpad2DescriptorEncodingAndFeatures(t *testing.T) {
 	if parsed.inputBits[appleReportIDTouch] != (appleMouseSize-1)*8 {
 		t.Fatalf("Apple Mouse 0x02 bits = %d, want %d", parsed.inputBits[appleReportIDTouch], (appleMouseSize-1)*8)
 	}
+	if parsed.inputBits[appleReportIDVendor3F] != 16*8 {
+		t.Fatalf("Apple TouchPad 0x3F bits = %d, want %d", parsed.inputBits[appleReportIDVendor3F], 16*8)
+	}
 	if parsed.inputBits[appleReportIDVendor44] != 63*8 {
 		t.Fatalf("Apple Vendor 0x44 bits = %d, want %d", parsed.inputBits[appleReportIDVendor44], 63*8)
 	}
-	if parsed.inputBits[appleReportIDVendor31] != 63*8 {
-		t.Fatalf("Apple Vendor 0x31 bits = %d, want %d", parsed.inputBits[appleReportIDVendor31], 63*8)
+	if parsed.featureBits[0xDB] != 73*8 {
+		t.Fatalf("Apple Feature 0xDB bits = %d, want %d", parsed.featureBits[0xDB], 73*8)
 	}
 
-	// Verify EP0 Feature probes never stall
-	for _, id := range []byte{0x02, 0xF1, 0xD1, 0xD3, 0xA1, 0xD9, 0xDB, 0x7F} {
-		resp, ok := a.HandleGetReport(hidReportTypeFeature, id, 16)
-		if !ok || len(resp) == 0 || resp[0] != id {
-			t.Fatalf("Apple GET_REPORT(Feature, 0x%02x) failed: ok=%v resp=%x", id, ok, resp)
+	// Verify two-step 0x01 register length selector + direct GET_REPORT for all Apple sensor registers
+	expectedLens := map[byte]int{
+		0xDB: 0x49,
+		0xD1: 0x01,
+		0xD3: 0x0C,
+		0xD0: 0x0F,
+		0xA1: 0x06,
+		0xD9: 0x10,
+		0x7F: 0x04,
+		0xC8: 0x01,
+	}
+	for reg, wantPayloadLen := range expectedLens {
+		if !a.HandleSetReport(hidReportTypeFeature, 0x01, []byte{0x01, reg}) {
+			t.Fatalf("SET_REPORT(0x01, [0x01, 0x%02x]) failed", reg)
+		}
+		selResp, ok := a.HandleGetReport(hidReportTypeFeature, 0x01, 16)
+		if !ok || len(selResp) != 5 || selResp[0] != 0x01 || selResp[1] != reg || int(binary.LittleEndian.Uint16(selResp[3:5])) != wantPayloadLen {
+			t.Fatalf("GET_REPORT(0x01) for reg 0x%02x mismatch: ok=%v resp=%x", reg, ok, selResp)
+		}
+		regResp, ok := a.HandleGetReport(hidReportTypeFeature, reg, 128)
+		if !ok || len(regResp) != wantPayloadLen+1 || regResp[0] != reg {
+			t.Fatalf("GET_REPORT(0x%02x) mismatch: ok=%v len=%d want=%d resp=%x", reg, ok, len(regResp), wantPayloadLen+1, regResp)
 		}
 	}
 
-	// Verify exact packet lengths 12 + 9*N for N = 0..5
+	// Verify exact packet lengths 12 + 9*N for N = 0..5 and header fields (TouchActive, 0x31, timestamp)
 	for n := 0; n <= touchMaxContacts; n++ {
 		f := TouchFrame{
 			FrameType:    touchFrameMultitouch,
@@ -290,21 +310,21 @@ func TestAppleMagicTrackpad2DescriptorEncodingAndFeatures(t *testing.T) {
 		if len(pkt) != wantLen {
 			t.Fatalf("N=%d packet len = %d, want %d", n, len(pkt), wantLen)
 		}
-		if pkt[0] != 0x02 || pkt[1] != 0x01 || pkt[4] != 0x78 || pkt[5] != 0x56 || pkt[6] != 0x00 {
+		if pkt[0] != 0x02 || pkt[1] != 0x01 || pkt[7] != 0x03 || pkt[8] != 0x31 || (pkt[9]&0x07) != 0x04 {
 			t.Fatalf("N=%d header mismatch: %x", n, pkt[:12])
 		}
 	}
 
-	// Verify exact Linux hid-magicmouse.c bit-unpacking round-trip across corner coordinates & states!
+	// Verify exact macOS AppleMultitouchDevice / VoodooInput bit-unpacking round-trip
 	testFrame := TouchFrame{
 		FrameType:    touchFrameMultitouch,
-		Buttons:      0x03,
+		Buttons:      0x00,
 		ContactCount: 3,
 		ScanTime:     0x001234,
 		Contacts: [touchMaxContacts]TouchContact{
-			{ID: 1, TipDown: true, Confidence: true, Pressure: 80, X: 0, Y: 0},          // top-left: X=-3678, Y=+2587
-			{ID: 2, TipDown: true, Confidence: true, Pressure: 120, X: 4095, Y: 4095},   // bottom-right: X=+3934, Y=-2478
-			{ID: 9, TipDown: false, Confidence: true, Pressure: 0, X: 2048, Y: 2048},    // lifted center
+			{ID: 0, TipDown: true, Confidence: true, Pressure: 80, X: 0, Y: 0},          // top-left: X=-4067, Y=+2603
+			{ID: 1, TipDown: true, Confidence: true, Pressure: 120, X: 4095, Y: 4095},   // bottom-right: X=+4067, Y=-2603
+			{ID: 8, TipDown: false, Confidence: true, Pressure: 0, X: 2048, Y: 2048},    // lifted center
 		},
 	}
 
@@ -316,10 +336,9 @@ func TestAppleMagicTrackpad2DescriptorEncodingAndFeatures(t *testing.T) {
 	type decodedAppleFinger struct {
 		id          byte
 		x           int16
-		rawY        int16
-		linuxY      int16
+		y           int16
+		fingerType  byte
 		stateVal    byte
-		down        bool
 		orientation int8
 		touchMajor  byte
 		touchMinor  byte
@@ -327,16 +346,14 @@ func TestAppleMagicTrackpad2DescriptorEncodingAndFeatures(t *testing.T) {
 		pressure    byte
 	}
 	decodeFinger := func(tdata []byte) decodedAppleFinger {
-		// Exact Linux drivers/hid/hid-magicmouse.c formulas:
 		x := int16((int32(tdata[1])<<27 | int32(tdata[0])<<19) >> 19)
-		rawY := int16((int32(tdata[3])<<30 | int32(tdata[2])<<22 | int32(tdata[1])<<14) >> 19)
+		y := int16((int32(tdata[3])<<30 | int32(tdata[2])<<22 | int32(tdata[1])<<14) >> 19)
 		return decodedAppleFinger{
 			id:          tdata[8] & 0x0F,
 			x:           x,
-			rawY:        rawY,
-			linuxY:      -rawY,
+			y:           y,
+			fingerType:  (tdata[3] >> 2) & 0x07,
 			stateVal:    tdata[3] >> 5,
-			down:        (tdata[3] & 0xC0) == 0x80,
 			orientation: int8(tdata[8]>>5) - 4,
 			touchMajor:  tdata[4],
 			touchMinor:  tdata[5],
@@ -346,29 +363,42 @@ func TestAppleMagicTrackpad2DescriptorEncodingAndFeatures(t *testing.T) {
 	}
 
 	f0 := decodeFinger(pkt[12:21])
-	if f0.id != 1 || f0.x != appleXMin || f0.rawY != appleYMax || f0.linuxY != -appleYMax || f0.stateVal != 4 || !f0.down || f0.orientation != 0 || f0.pressure != 80 {
+	if f0.id != 1 || f0.x != -(appleMT2MaxX/2) || f0.y != (appleMT2MaxY/2) || f0.fingerType != appleFingerTypeIndex || f0.stateVal != appleTouchStateActive || f0.orientation != 0 {
 		t.Fatalf("finger 0 decoded mismatch: %+v", f0)
 	}
 	f1 := decodeFinger(pkt[21:30])
-	if f1.id != 2 || f1.x != appleXMax || f1.rawY != appleYMin || f1.linuxY != -appleYMin || f1.stateVal != 4 || !f1.down || f1.orientation != 0 || f1.pressure != 120 {
+	if f1.id != 2 || f1.x != (appleMT2MaxX/2) || f1.y != -(appleMT2MaxY/2) || f1.fingerType != appleFingerTypeIndex || f1.stateVal != appleTouchStateActive || f1.orientation != 0 {
 		t.Fatalf("finger 1 decoded mismatch: %+v", f1)
 	}
 	f2 := decodeFinger(pkt[30:39])
-	if f2.id != 9 || f2.stateVal != 7 || f2.down || f2.orientation != 0 || f2.pressure != 0 || f2.touchMajor != 0 {
+	if f2.id != 9 || f2.stateVal != appleTouchStateStop || f2.orientation != 0 || f2.pressure != 0 || f2.touchMajor != 0 {
 		t.Fatalf("finger 2 (lifted) decoded mismatch: %+v", f2)
 	}
 
-	// Before MT activation: fallback mouse report (5B); after SET_REPORT(0x02, [0x02, 0x01]): MT report (39B)
+	// Before MT activation: 8B fallback mouse report; after SET_REPORT(0x02, [0x02, 0x01]): Start -> Active -> 3-pkt lift
 	preOut := a.EncodeFrame(testFrame)
 	if len(preOut) != 1 || len(preOut[0]) != appleMouseSize {
-		t.Fatalf("expected 5B fallback mouse before MT activation, got %d pkts len=%d", len(preOut), len(preOut[0]))
+		t.Fatalf("expected 8B fallback mouse before MT activation, got %d pkts len=%d", len(preOut), len(preOut[0]))
 	}
 	if !a.HandleSetReport(hidReportTypeFeature, 0x02, []byte{0x02, 0x01}) {
 		t.Fatalf("Apple MT activation failed")
 	}
-	postOut := a.EncodeFrame(testFrame)
-	if len(postOut) != 1 || len(postOut[0]) != 39 {
-		t.Fatalf("expected 39B Apple MT packet after activation, got len=%d", len(postOut[0]))
+	startOut := a.EncodeFrame(testFrame)
+	if len(startOut) != 1 || len(startOut[0]) != 39 || decodeFinger(startOut[0][12:21]).stateVal != appleTouchStateStart {
+		t.Fatalf("expected kTouchStateStart(3) on first touch, got %+v", decodeFinger(startOut[0][12:21]))
+	}
+	activeOut := a.EncodeFrame(testFrame)
+	if len(activeOut) != 1 || decodeFinger(activeOut[0][12:21]).stateVal != appleTouchStateActive {
+		t.Fatalf("expected kTouchStateActive(4) on second touch, got %+v", decodeFinger(activeOut[0][12:21]))
+	}
+	liftFrame := TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		ContactCount: 1,
+		Contacts:     [touchMaxContacts]TouchContact{{ID: 0, TipDown: false, X: 1000, Y: 1000}},
+	}
+	liftOut := a.EncodeFrame(liftFrame)
+	if len(liftOut) != 3 || liftOut[0][7] != 0x02 || len(liftOut[2]) != appleMTHeaderSize {
+		t.Fatalf("expected 3-packet lift sequence, got %d pkts", len(liftOut))
 	}
 }
 
