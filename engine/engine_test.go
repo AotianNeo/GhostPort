@@ -227,7 +227,11 @@ func TestVirtualFAT32AndFsckMsdos(t *testing.T) {
 	}
 
 	// On macOS, dump the partition (only ~133MB sparse-friendly in TempDir) and run REAL `fsck_msdos -n`!
-	if fsckPath, err := exec.LookPath("fsck_msdos"); err == nil {
+	fsckPath, err := exec.LookPath("fsck_msdos")
+	if err != nil {
+		fsckPath, err = exec.LookPath("fsck.fat")
+	}
+	if err == nil {
 		partImg := filepath.Join(t.TempDir(), "part.fat32")
 		f, err := os.Create(partImg)
 		if err != nil {
@@ -259,8 +263,8 @@ func TestVirtualFAT32AndFsckMsdos(t *testing.T) {
 
 		out, err := exec.Command(fsckPath, "-n", partImg).CombinedOutput()
 		if err != nil {
-			t.Fatalf("fsck_msdos failed: %v\nOutput:\n%s", err, string(out))
+			t.Fatalf("%s -n failed: %v\nOutput:\n%s", filepath.Base(fsckPath), err, string(out))
 		}
-		t.Logf("fsck_msdos -n PASSED:\n%s", string(out))
+		t.Logf("%s -n PASSED:\n%s", filepath.Base(fsckPath), string(out))
 	}
 }

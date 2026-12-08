@@ -11,7 +11,8 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.0.0-111827?style=flat-square" alt="Version 1.0.0" />
+  <a href="https://github.com/AotianNeo/GhostPort/actions/workflows/ci.yml"><img src="https://github.com/AotianNeo/GhostPort/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/AotianNeo/GhostPort/releases/latest"><img src="https://img.shields.io/github/v/release/AotianNeo/GhostPort?style=flat-square&color=111827" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/license-MIT-111827?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/android-11%E2%80%9316%20(Root)-111827?style=flat-square" alt="Android 11 to 16 Root" />
   <img src="https://img.shields.io/badge/engine-Go%20arm64%20FunctionFS-111827?style=flat-square" alt="Go arm64 FunctionFS" />
