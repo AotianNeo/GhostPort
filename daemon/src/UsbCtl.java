@@ -1507,7 +1507,10 @@ public final class UsbCtl {
                     freezeGadgetHal();
                 }
 
-                // 1. Detach UDC cleanly so host sees fresh device attach
+                // 1. Stop any active FunctionFS engines BEFORE writing UDC=none to avoid kernel
+                //    functionfs_unbind() deadlock while ep1/ep2 are still held open.
+                stopFfsStorageEngine(false);
+                stopFfsHidEngine(false);
                 writeSilent(GADGET_DIR + "/UDC", "none");
                 sleepQuiet(380L);
 
@@ -1687,6 +1690,9 @@ public final class UsbCtl {
                 log("Exiting virtual drives (wasComposite=" + wasComposite + ", engine=" + mActiveEngine + "); restoring mode=" + savedMode);
 
                 mHid.closeAllStreams();
+                // Stop FunctionFS engines BEFORE UDC=none so kernel functionfs_unbind() never blocks
+                stopFfsStorageEngine(false);
+                stopFfsHidEngine(false);
                 writeSilent(GADGET_DIR + "/UDC", "none");
                 sleepQuiet(350L);
 
@@ -1809,6 +1815,14 @@ public final class UsbCtl {
             // Apple Magic Trackpad 2 (05AC:0265) MUST be standalone with clean Apple identity
             boolean effComposite = "apple".equals(mode) ? false : composite;
 
+            // Idempotent fast-path: already active in the exact requested mode & healthy on UDC
+            boolean needsFfsHid = "ptp".equals(mode) || "apple".equals(mode);
+            if (!mVirtualDriveActive && mHidActive && mode.equals(mHidMode) && (mHidComposite == effComposite)
+                    && isHidLinked() && !readTrim(GADGET_DIR + "/UDC").isEmpty()
+                    && (!needsFfsHid || (mFfsHidProc != null && mFfsHidProc.isAlive()))) {
+                return;
+            }
+
             // If switching between standalone <-> composite HID without virtual drives, restore cleanly first
             if (!mVirtualDriveActive && mHidActive && (mHidComposite != effComposite)) {
                 exitVirtualDrivesInternal();
@@ -1871,7 +1885,12 @@ public final class UsbCtl {
                     freezeGadgetHal();
                 }
 
-                // 1. Detach UDC cleanly before modifying FunctionFS or descriptors
+                // 1. Stop any running FunctionFS engines BEFORE writing UDC=none so kernel
+                //    functionfs_unbind() never deadlocks waiting for open ep1/ep2 file descriptors.
+                stopFfsHidEngine(false);
+                if (mVirtualDriveActive || isStorageFunctionLinked() || !readKernelActiveLuns().isEmpty()) {
+                    stopFfsStorageEngine(false);
+                }
                 writeSilent(GADGET_DIR + "/UDC", "none");
                 sleepQuiet(350L);
 
