@@ -131,6 +131,14 @@ func (e *botEngine) resetAllLuns() {
 	}
 }
 
+func (e *botEngine) syncAllLuns() {
+	for _, u := range e.luns {
+		if u != nil && u.backend != nil {
+			_ = u.backend.Sync()
+		}
+	}
+}
+
 func (e *botEngine) runBulkLoop() {
 	// Rule: 1024-byte CBW buffer tolerates 64B/512B/1024B endpoint transfers cleanly
 	var cbw [1024]byte
@@ -344,7 +352,10 @@ func (e *botEngine) processCommand(tag, dataLen uint32, dirIn bool, lunIdx, cbLe
 		}
 		e.sendMetaReply(tag, dataLen, sense[:alloc], cswStatusGood)
 
-	case 0x1B: // START STOP UNIT
+	case 0x1B: // START STOP UNIT — flush writable virtual drives cleanly on stop/eject!
+		if (cdb[4] & 0x01) == 0 {
+			_ = u.backend.Sync()
+		}
 		e.sendCSW(tag, 0, cswStatusGood)
 
 	case 0x1D: // SEND DIAGNOSTIC (self-test no-op success)

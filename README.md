@@ -54,7 +54,7 @@
 ## Features
 
 - **Virtual Ventoy** — Point to your ISO folder once and pick which OS to boot right on the PC screen. Zero ISO copying, full UEFI and Legacy BIOS support, and files over 4 GB work natively.
-- **Map Any Folder as a Virtual USB Drive** — Expose any Android folder on the fly as a native **exFAT** (>4 GB files) or **FAT32** USB drive recognized directly by Windows, macOS Finder, Linux, BIOS, and UEFI.
+- **Map Any Folder as a Virtual USB Drive** — Expose any Android folder on the fly as a read-write or read-only **exFAT** (>4 GB files) or **FAT32** USB drive recognized natively by Windows, macOS Finder, Linux, BIOS, and UEFI. Writes from PC sync straight back into the folder.
 - **Zero-Copy ISO & Disk Mounting** — Boot raw Windows, Linux, and WinPE ISOs directly as Virtual FAT32, DVD-ROM, or Raw Disk (up to 8 LUNs), or create blank formatted images directly on the phone.
 - **1000 Hz Windows & Mac Trackpad + Full Keyboard** — Emulates a native **Windows Precision Touchpad**, **Apple Magic Trackpad 2** (macOS multi-touch & momentum scroll), or universal BIOS mouse alongside a complete **F1–F12** keyboard with sticky modifiers.
 - **USB Mode & Power Control** — Switch instantly between Charging, MTP, PTP, RNDIS, and driverless macOS NCM networking, pause USB charging during long sessions, and use the Quick Settings tile.
@@ -80,9 +80,9 @@ ghostport status
 ghostport ventoy install auto
 ghostport ventoy mount /sdcard/GhostPort
 
-# Map any folder as a zero-copy virtual exFAT or FAT32 USB drive
-ghostport mount-dir /sdcard/Download --exfat
-ghostport mount-dir /sdcard/GhostPort --fat32
+# Map any folder as a writable (or read-only) virtual exFAT / FAT32 USB drive
+ghostport mount-dir /sdcard/Download --exfat --rw
+ghostport mount-dir /sdcard/GhostPort --fat32 --rw
 
 # Mount an ISO directly or eject all virtual drives
 ghostport mount /sdcard/GhostPort/Win11.iso --fat32

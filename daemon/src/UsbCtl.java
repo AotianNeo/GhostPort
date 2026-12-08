@@ -241,7 +241,7 @@ public final class UsbCtl {
             this.kernelPath = kernelPath;
             this.driveMode = normalizeDriveMode(driveMode, false);
             this.cdrom = "dvd".equals(this.driveMode);
-            this.ro = this.cdrom || "fat32".equals(this.driveMode) || isDirectoryDriveMode(this.driveMode) || ro;
+            this.ro = this.cdrom || "ventoy".equals(this.driveMode) || ro;
         }
 
         public LunSpec(int lun, String displayPath, String kernelPath, boolean cdrom, boolean ro) {
@@ -732,9 +732,10 @@ public final class UsbCtl {
                 Map<String, Object> res = buildStatusMap();
                 res.put("ok", true);
                 String modeLabel = describeDriveModeZh(specs.get(0).driveMode);
+                String rwLabel = specs.get(0).ro ? "只读" : "读写";
                 String spdLabel = "ss".equals(mUsbSpeed) ? "USB 3.0" : "USB 2.0 兼容";
                 String engLabel = "ghostport_go".equals(mActiveEngine) ? "GhostPort Go" : "Kernel MSC";
-                res.put("message", "已挂载 " + specs.size() + " 个驱动器 [" + modeLabel + " · " + spdLabel + " · " + engLabel + "]");
+                res.put("message", "已挂载 " + specs.size() + " 个驱动器 [" + modeLabel + " " + rwLabel + " · " + spdLabel + " · " + engLabel + "]");
                 return res;
             }
             if ("POST".equals(method) && "/api/unmount".equals(path)) {
@@ -1213,7 +1214,8 @@ public final class UsbCtl {
             if ("ventoy".equals(normMode) && !isVentoyPayloadReady()) {
                 throw new IllegalArgumentException("Ventoy 引导核心未安装，请先下载官方 Ventoy 或导入本地压缩包");
             }
-            return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, true);
+            boolean effDirRo = "ventoy".equals(normMode) || ro;
+            return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, effDirRo);
         }
         if (!isAllowedImagePath(canonical)) {
             throw new IllegalArgumentException("Path outside allowed storage directories: " + rawPath);
@@ -1224,7 +1226,7 @@ public final class UsbCtl {
         if (f.length() < 512L) {
             throw new IllegalArgumentException("Image file too small (< 512 bytes): " + rawPath);
         }
-        boolean effRo = "dvd".equals(normMode) || "fat32".equals(normMode) || ro;
+        boolean effRo = "dvd".equals(normMode) || ro;
         return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, effRo);
     }
 
@@ -1368,9 +1370,10 @@ public final class UsbCtl {
             if (mFfsStorageProc != null) {
                 mFfsStorageProc.destroy();
                 try {
-                    if (!mFfsStorageProc.waitFor(700L, TimeUnit.MILLISECONDS)) {
+                    // Allow up to 4s for writable Virtual FAT32/exFAT final sync flush before force kill
+                    if (!mFfsStorageProc.waitFor(4000L, TimeUnit.MILLISECONDS)) {
                         mFfsStorageProc.destroyForcibly();
-                        mFfsStorageProc.waitFor(300L, TimeUnit.MILLISECONDS);
+                        mFfsStorageProc.waitFor(500L, TimeUnit.MILLISECONDS);
                     }
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
@@ -3905,11 +3908,10 @@ public final class UsbCtl {
                     String a = args[i];
                     if ("--lun".equals(a) && i + 1 < args.length) lun = Integer.parseInt(args[++i]);
                     else if ("--ventoy".equals(a)) { driveMode = "ventoy"; roOverride = true; }
-                    else if ("--exfat".equals(a) || "--dir-exfat".equals(a)) { driveMode = "dir_exfat"; roOverride = true; }
-                    else if ("--dir-fat32".equals(a)) { driveMode = "dir_fat32"; roOverride = true; }
+                    else if ("--exfat".equals(a) || "--dir-exfat".equals(a)) { driveMode = "dir_exfat"; }
+                    else if ("--dir-fat32".equals(a)) { driveMode = "dir_fat32"; }
                     else if ("--fat32".equals(a) || "--vfat".equals(a)) {
                         driveMode = "mount-dir".equals(cmd) ? "dir_fat32" : "fat32";
-                        roOverride = true;
                     }
                     else if ("--cdrom".equals(a) || "--dvd".equals(a)) { driveMode = "dvd"; roOverride = true; }
                     else if ("--disk".equals(a) || "--hdd".equals(a)) { driveMode = "hdd"; }
@@ -4170,7 +4172,7 @@ public final class UsbCtl {
         System.out.println("Usage:");
         System.out.println("  ghostport [status [--json]|charging|mtp|ptp|rndis|ncm|popup|heal]");
         System.out.println("  ghostport mount <img_or_iso> [--lun 0..7] [--fat32|--dvd|--hdd] [--ro|--rw] [--usb2|--usb3] [--pure|--composite] [--append|--kernel]");
-        System.out.println("  ghostport mount-dir <folder> [--exfat|--fat32|--ventoy] [--lun 0..7] [--usb2|--usb3] [--pure|--composite] [--append]");
+        System.out.println("  ghostport mount-dir <folder> [--exfat|--fat32|--ventoy] [--rw|--ro] [--lun 0..7] [--usb2|--usb3] [--pure|--composite] [--append]");
         System.out.println("  ghostport ventoy [status|install [auto|<archive>]|mount <iso_folder> [--usb3] [--composite]]");
         System.out.println("  ghostport unmount [lun|all]   (alias: eject)");
         System.out.println("  ghostport dirs [list|add <path>|rm <path>|default <path>|reset]");

@@ -200,4 +200,6 @@
     <string name="mode_dir_fat32_desc">極致相容舊主機板、UEFI 與嵌入式裝置（單檔限 4 GB 內）</string>
     <string name="mode_ventoy_title">虛擬 Ventoy 啟動碟</string>
     <string name="action_mount_folder">立即映射掛載</string>
+    <string name="folder_rw_title">允許電腦寫入（即時同步至資料夾）</string>
+    <string name="folder_rw_desc">電腦端新建、修改、重新命名與刪除將自動寫回此手機資料夾</string>
 </resources>

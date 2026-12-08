@@ -73,11 +73,23 @@ func openLunSpec(spec, ventoyDir string) (*lunUnit, error) {
 		isRo := rwMode != "rw"
 		backend, err = NewCachedFileBackend(imgPath, 512, isRo, false, "USB-HDD")
 	case "fat32", "vfat32":
-		backend, err = NewVirtualFAT32Backend(imgPath)
+		if rwMode == "rw" {
+			backend, err = NewWritableVirtualFAT32ISOBackend(imgPath)
+		} else {
+			backend, err = NewVirtualFAT32Backend(imgPath)
+		}
 	case "dir_fat32", "folder_fat32":
-		backend, err = NewVirtualFAT32DirBackend(imgPath)
+		if rwMode == "rw" {
+			backend, err = NewWritableVirtualFAT32DirBackend(imgPath)
+		} else {
+			backend, err = NewVirtualFAT32DirBackend(imgPath)
+		}
 	case "dir_exfat", "folder_exfat", "exfat":
-		backend, err = NewVirtualExFATDirBackend(imgPath)
+		if rwMode == "rw" {
+			backend, err = NewWritableVirtualExFATDirBackend(imgPath)
+		} else {
+			backend, err = NewVirtualExFATDirBackend(imgPath)
+		}
 	case "ventoy", "vventoy":
 		backend, err = NewVirtualVentoyBackend(imgPath, ventoyDir)
 	default:
@@ -283,6 +295,7 @@ func (e *botEngine) runEp0Loop() {
 		case ffsEventUnbind:
 			log.Printf("[ep0] FUNCTIONFS_UNBIND")
 			e.setEnabled(false)
+			e.syncAllLuns()
 		case ffsEventEnable:
 			log.Printf("[ep0] FUNCTIONFS_ENABLE")
 			e.resetAllLuns()
@@ -290,6 +303,7 @@ func (e *botEngine) runEp0Loop() {
 		case ffsEventDisable:
 			log.Printf("[ep0] FUNCTIONFS_DISABLE")
 			e.setEnabled(false)
+			e.syncAllLuns()
 		case ffsEventSuspend:
 			if e.verbose {
 				log.Printf("[ep0] FUNCTIONFS_SUSPEND")
@@ -445,7 +459,7 @@ func main() {
 	}
 	defer syscall.Close(epOutFd)
 
-	log.Printf("GhostPort v1.0.0 Go Storage Engine ready (maxLun=%d, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
+	log.Printf("GhostPort v1.1.0 Go Storage Engine ready (maxLun=%d, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
 	if *readyFile != "" {
 		_ = os.WriteFile(*readyFile, []byte("READY\n"), 0600)
 	}
@@ -475,9 +489,14 @@ func main() {
 	}()
 
 	sig := <-sigCh
-	log.Printf("Received signal %v; shutting down GhostPort storage engine...", sig)
+	log.Printf("Received signal %v; flushing & shutting down GhostPort storage engine...", sig)
 	eng.stopping.Store(true)
 	eng.setEnabled(false)
+	for _, u := range lunSlice {
+		if u != nil && u.backend != nil {
+			_ = u.backend.Close()
+		}
+	}
 	if *readyFile != "" {
 		_ = os.Remove(*readyFile)
 	}

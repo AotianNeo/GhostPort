@@ -200,4 +200,6 @@
     <string name="mode_dir_fat32_desc">极致兼容老主板、UEFI 与嵌入式设备（单文件限 4 GB 内）</string>
     <string name="mode_ventoy_title">虚拟 Ventoy 启动盘</string>
     <string name="action_mount_folder">立即映射挂载</string>
+    <string name="folder_rw_title">允许电脑写入（实时同步至文件夹）</string>
+    <string name="folder_rw_desc">电脑端新建、修改、重命名与删除将原子落盘回该手机文件夹</string>
 </resources>

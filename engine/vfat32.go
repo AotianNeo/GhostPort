@@ -54,17 +54,21 @@ type vfatRun struct {
 type VirtualFAT32Backend struct {
 	backing  *CachedFileBackend
 	tree     *ISOTree
+	hostTree *HostTree
 	hostPool *HostFilePool
 	modeDesc string
 
-	secPerClus    uint32
-	clusterBytes  int64
-	volLabel      [11]byte
-	totalSectors  uint64 // full virtual disk sectors (MBR + partition)
-	partSectors   uint32
-	fatSectors    uint32
-	totalClusters uint32
-	dataStartLBA  uint64 // absolute disk LBA where Cluster 2 begins
+	writableAttrs  bool
+	extraFreeBytes int64
+	secPerClus     uint32
+	clusterBytes   int64
+	volLabel       [11]byte
+	totalSectors   uint64 // full virtual disk sectors (MBR + partition)
+	partSectors    uint32
+	fatSectors     uint32
+	totalClusters  uint32
+	usedClusters   uint32
+	dataStartLBA   uint64 // absolute disk LBA where Cluster 2 begins
 
 	mbrSector    [512]byte
 	vbrSector    [512]byte
@@ -76,6 +80,10 @@ type VirtualFAT32Backend struct {
 }
 
 func NewVirtualFAT32Backend(isoPath string) (*VirtualFAT32Backend, error) {
+	return NewVirtualFAT32BackendWithOpts(isoPath, 0, false)
+}
+
+func NewVirtualFAT32BackendWithOpts(isoPath string, extraFreeBytes int64, writableAttrs bool) (*VirtualFAT32Backend, error) {
 	backing, err := NewCachedFileBackend(isoPath, 2048, true, false, "FAT32-ISO-BACKING")
 	if err != nil {
 		return nil, err
@@ -91,11 +99,13 @@ func NewVirtualFAT32Backend(isoPath string) (*VirtualFAT32Backend, error) {
 	}
 
 	v := &VirtualFAT32Backend{
-		backing:      backing,
-		tree:         tree,
-		modeDesc:     "FAT32-ISO(" + tree.Format + ")",
-		secPerClus:   vfatSecPerClus,
-		clusterBytes: vfatClusterBytes,
+		backing:        backing,
+		tree:           tree,
+		modeDesc:       "FAT32-ISO(" + tree.Format + ")",
+		writableAttrs:  writableAttrs,
+		extraFreeBytes: extraFreeBytes,
+		secPerClus:     vfatSecPerClus,
+		clusterBytes:   vfatClusterBytes,
 	}
 	v.volLabel = formatFatLabel(tree.VolumeLabel)
 	if err := v.buildLayout(); err != nil {
@@ -106,8 +116,11 @@ func NewVirtualFAT32Backend(isoPath string) (*VirtualFAT32Backend, error) {
 }
 
 // NewVirtualFAT32DirBackend maps ANY local directory zero-copy as a standard MBR + FAT32 USB drive.
-// Uses 4 KiB clusters (SecPerClus=8) supporting up to 1 TiB folders and files < 4 GiB.
 func NewVirtualFAT32DirBackend(dirPath string) (*VirtualFAT32Backend, error) {
+	return NewVirtualFAT32DirBackendWithOpts(dirPath, 0, false)
+}
+
+func NewVirtualFAT32DirBackendWithOpts(dirPath string, extraFreeBytes int64, writableAttrs bool) (*VirtualFAT32Backend, error) {
 	ht, err := ScanHostDir(dirPath)
 	if err != nil {
 		return nil, err
@@ -143,12 +156,25 @@ func NewVirtualFAT32DirBackend(dirPath string) (*VirtualFAT32Backend, error) {
 		MaxFileSize: uint64(ht.MaxFileSize),
 	}
 	pool := NewHostFilePool(ht.Files)
+	// Pick optimal cluster size for directories:
+	// 4 KiB (8 sectors) for <= 4 GiB total; 16 KiB (32 sectors) for <= 64 GiB; 32 KiB (64 sectors) above.
+	// Always a multiple of 4 KiB so CoW page rebinding aligns cleanly!
+	secPerClus := uint32(8)
+	estTotal := ht.TotalBytes + extraFreeBytes
+	if estTotal > 64*1024*1024*1024 {
+		secPerClus = 64 // 32 KiB
+	} else if estTotal > 4*1024*1024*1024 {
+		secPerClus = 32 // 16 KiB
+	}
 	v := &VirtualFAT32Backend{
-		tree:         isoTree,
-		hostPool:     pool,
-		modeDesc:     "FAT32-DIR",
-		secPerClus:   8, // 4 KiB clusters for host directories
-		clusterBytes: 4096,
+		tree:           isoTree,
+		hostTree:       ht,
+		hostPool:       pool,
+		modeDesc:       "FAT32-DIR",
+		writableAttrs:  writableAttrs,
+		extraFreeBytes: extraFreeBytes,
+		secPerClus:     secPerClus,
+		clusterBytes:   int64(secPerClus) * vfatBytesPerSec,
 	}
 	v.volLabel = formatFatLabel(ht.VolumeLabel)
 	if err := v.buildLayout(); err != nil {
@@ -376,7 +402,11 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 				attr = 0x10
 			} else {
 				clus = fileStartClus[ch]
-				attr = 0x20 | 0x01 // Archive + Read-Only
+				if v.writableAttrs {
+					attr = 0x20 // Archive (writable!)
+				} else {
+					attr = 0x20 | 0x01 // Archive + Read-Only
+				}
 				sz = uint32(ch.Size)
 				if db.node == v.tree.Root && strings.EqualFold(ch.Name, "bootmgr") {
 					hasBootmgr = true
@@ -389,15 +419,35 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 	}
 
 	usedClusters := nextClus - 2
-	totalClusters := usedClusters + 1024 // leave a tiny free headroom
-	if totalClusters < vfatMinClusters {
-		totalClusters = vfatMinClusters
+	v.usedClusters = usedClusters
+	extraClus := uint64(1024)
+	if v.extraFreeBytes > 0 {
+		want := uint64((v.extraFreeBytes + v.clusterBytes - 1) / v.clusterBytes)
+		if want > extraClus {
+			extraClus = want
+		}
 	}
+	totalClus64 := uint64(usedClusters) + extraClus
+	if totalClus64 < vfatMinClusters {
+		totalClus64 = vfatMinClusters
+	}
+	// Keep 32-bit FAT32 sector count safely under 0xFFFFFF00 (~2 TiB)
+	maxClusBySec := (uint64(0xFFFF0000) - uint64(vfatReservedSecs)) / (uint64(v.secPerClus) + 1)
+	if totalClus64 > maxClusBySec {
+		totalClus64 = maxClusBySec
+	}
+	if totalClus64 > 0x0FFFFFF0 {
+		totalClus64 = 0x0FFFFFF0
+	}
+	totalClusters := uint32(totalClus64)
 	v.totalClusters = totalClusters
 
-	// FAT entries = totalClusters + 2 (clusters 0 & 1 reserved)
+	// FAT entries = totalClusters + 2 (clusters 0 & 1 reserved).
+	// Round fatSectors up to a multiple of 4 so 2*fatSectors is a multiple of 8 sectors (4 KiB),
+	// guaranteeing dataStartLBA (Cluster 2) is strictly 4 KiB aligned for CoW page rebinding and OS I/O!
 	fatEntries := uint64(totalClusters) + 2
 	v.fatSectors = uint32((fatEntries*4 + vfatBytesPerSec - 1) / vfatBytesPerSec)
+	v.fatSectors = (v.fatSectors + 3) &^ 3
 	dataSecs := uint64(totalClusters) * uint64(v.secPerClus)
 	partSecs := uint64(vfatReservedSecs) + uint64(vfatNumFATs)*uint64(v.fatSectors) + dataSecs
 	if partSecs > 0xFFFFFFFF {
@@ -409,7 +459,7 @@ func (v *VirtualFAT32Backend) buildLayout() error {
 
 	v.buildMBR()
 	v.buildVBR(hasBootmgr)
-	v.buildFSInfo(totalClusters - usedClusters)
+	v.buildFSInfo(totalClusters-usedClusters, nextClus)
 	return nil
 }
 
@@ -477,12 +527,15 @@ func (v *VirtualFAT32Backend) buildVBR(hasBootmgr bool) {
 	b[511] = 0xAA
 }
 
-func (v *VirtualFAT32Backend) buildFSInfo(freeClusters uint32) {
+func (v *VirtualFAT32Backend) buildFSInfo(freeClusters, nextFree uint32) {
 	clear(v.fsInfoSector[:])
 	binary.LittleEndian.PutUint32(v.fsInfoSector[0:4], 0x41615252)   // FSI_LeadSig
 	binary.LittleEndian.PutUint32(v.fsInfoSector[484:488], 0x61417272) // FSI_StrucSig
 	binary.LittleEndian.PutUint32(v.fsInfoSector[488:492], freeClusters)
-	binary.LittleEndian.PutUint32(v.fsInfoSector[492:496], 0xFFFFFFFF) // FSI_Nxt_Free
+	if nextFree < 2 || nextFree >= v.totalClusters+2 {
+		nextFree = 0xFFFFFFFF
+	}
+	binary.LittleEndian.PutUint32(v.fsInfoSector[492:496], nextFree) // FSI_Nxt_Free
 	v.fsInfoSector[510] = 0x55
 	v.fsInfoSector[511] = 0xAA
 }

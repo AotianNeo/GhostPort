@@ -311,6 +311,10 @@ func (p *HostFilePool) ReadFileAt(fileIdx int, dst []byte, off int64) (int, erro
 
 		f, err := p.getFileLocked(fileIdx)
 		if err != nil {
+			if os.IsNotExist(err) {
+				clear(dst[done:toRead])
+				break
+			}
 			return done, err
 		}
 
@@ -347,6 +351,44 @@ func (p *HostFilePool) ReadFileAt(fileIdx int, dst []byte, off int64) (int, erro
 	}
 
 	return len(dst), nil
+}
+
+func (p *HostFilePool) RenamePath(oldPath, newPath string) {
+	oldClean := filepath.Clean(oldPath)
+	newClean := filepath.Clean(newPath)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for idx, n := range p.files {
+		if filepath.Clean(n.HostPath) == oldClean {
+			n.HostPath = newClean
+			if e, ok := p.open[idx]; ok {
+				_ = e.f.Close()
+				delete(p.open, idx)
+			}
+			if p.raFileIdx == idx {
+				p.raFileIdx = -1
+				p.raLen = 0
+			}
+		}
+	}
+}
+
+func (p *HostFilePool) InvalidatePath(hostPath string) {
+	clean := filepath.Clean(hostPath)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for idx, n := range p.files {
+		if filepath.Clean(n.HostPath) == clean {
+			if e, ok := p.open[idx]; ok {
+				_ = e.f.Close()
+				delete(p.open, idx)
+			}
+			if p.raFileIdx == idx {
+				p.raFileIdx = -1
+				p.raLen = 0
+			}
+		}
+	}
 }
 
 func (p *HostFilePool) Close() error {

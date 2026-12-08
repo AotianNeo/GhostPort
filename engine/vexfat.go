@@ -55,6 +55,7 @@ type VirtualExFATPartition struct {
 
 	volLabel          string
 	partStartLBA      uint64
+	extraFreeBytes    int64
 	secPerClusShift   uint8
 	secPerClus        uint32
 	clusterBytes      int64
@@ -220,11 +221,15 @@ func formatExfatLabel(label string) string {
 // ==================== VirtualExFATPartition Construction ====================
 
 func NewVirtualExFATPartition(tree *HostTree, pool *HostFilePool, partStartLBA uint64, volLabel string) (*VirtualExFATPartition, error) {
+	return NewVirtualExFATPartitionWithOpts(tree, pool, partStartLBA, volLabel, 0)
+}
+
+func NewVirtualExFATPartitionWithOpts(tree *HostTree, pool *HostFilePool, partStartLBA uint64, volLabel string, extraFreeBytes int64) (*VirtualExFATPartition, error) {
 	initExfatUpcase()
 
 	// Pick cluster size: 32 KiB (64 sectors) up to 32 GiB; 128 KiB (256 sectors) for huge folders
 	shift := uint8(6) // 2^6 = 64 sectors = 32 KiB
-	if tree.TotalBytes > 32*1024*1024*1024 {
+	if tree.TotalBytes+extraFreeBytes > 32*1024*1024*1024 {
 		shift = 8 // 2^8 = 256 sectors = 128 KiB
 	}
 	secPerClus := uint32(1) << shift
@@ -246,6 +251,7 @@ func NewVirtualExFATPartition(tree *HostTree, pool *HostFilePool, partStartLBA u
 		pool:            pool,
 		volLabel:        volLabel,
 		partStartLBA:    partStartLBA,
+		extraFreeBytes:  extraFreeBytes,
 		secPerClusShift: shift,
 		secPerClus:      secPerClus,
 		clusterBytes:    clusBytes,
@@ -305,13 +311,25 @@ func (p *VirtualExFATPartition) buildLayout() error {
 	}
 
 	// Converge Allocation Bitmap size (usually 1 iteration; 2 max)
+	extraClus := uint64(256)
+	if p.extraFreeBytes > 0 {
+		want := uint64((p.extraFreeBytes + clusBytes - 1) / clusBytes)
+		if want > extraClus {
+			extraClus = want
+		}
+	}
 	var bitmapClus uint64 = 1
 	var totalClusters uint32
 	for iter := 0; iter < 4; iter++ {
 		used := bitmapClus + upcaseClus + estDirClus + estFileClus
-		tot := used + 256 // tiny free headroom
+		tot := used + extraClus
 		if tot < exfatMinClusters {
 			tot = exfatMinClusters
+		}
+		// Keep MBR Partition 1 sector count within 32-bit MBR limit (< 2 TiB)
+		maxClusMBR := (uint64(0xFFFF0000) - 65536) / uint64(p.secPerClus)
+		if tot > maxClusMBR {
+			tot = maxClusMBR
 		}
 		if tot > 0xFFFFFFF0 {
 			return fmt.Errorf("virtual exFAT cluster count overflow")
@@ -776,12 +794,16 @@ type VirtualExFATBackend struct {
 }
 
 func NewVirtualExFATDirBackend(dirPath string) (*VirtualExFATBackend, error) {
+	return NewVirtualExFATDirBackendWithOpts(dirPath, 0)
+}
+
+func NewVirtualExFATDirBackendWithOpts(dirPath string, extraFreeBytes int64) (*VirtualExFATBackend, error) {
 	tree, err := ScanHostDir(dirPath)
 	if err != nil {
 		return nil, err
 	}
 	pool := NewHostFilePool(tree.Files)
-	part, err := NewVirtualExFATPartition(tree, pool, exfatDefaultStartLBA, tree.VolumeLabel)
+	part, err := NewVirtualExFATPartitionWithOpts(tree, pool, exfatDefaultStartLBA, tree.VolumeLabel, extraFreeBytes)
 	if err != nil {
 		_ = pool.Close()
 		return nil, err

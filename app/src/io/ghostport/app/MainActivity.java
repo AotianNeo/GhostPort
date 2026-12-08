@@ -2383,7 +2383,7 @@ public final class MainActivity extends Activity {
                 modeChecks[i].setTextColor(sel ? C_CYAN : C_MUTED);
             }
             if (rwSwRef[0] != null) {
-                boolean allowRw = "hdd".equals(selectedMode[0]);
+                boolean allowRw = "hdd".equals(selectedMode[0]) || "fat32".equals(selectedMode[0]);
                 rwSwRef[0].setEnabled(allowRw);
                 if (!allowRw) {
                     rwEnabled[0] = false;
@@ -2492,7 +2492,7 @@ public final class MainActivity extends Activity {
                 .setView(sv)
                 .setPositiveButton(getString(R.string.action_mount_now), (d, w) -> {
                     String dm = selectedMode[0];
-                    boolean ro = !"hdd".equals(dm) || !rwEnabled[0];
+                    boolean ro = "dvd".equals(dm) || !rwEnabled[0];
                     String strategy = compositeEnabled[0] ? "composite" : "pure";
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
                     boolean append = appendEnabled[0];
@@ -2701,6 +2701,7 @@ public final class MainActivity extends Activity {
                 (overrideFolder != null && !overrideFolder.isEmpty()) ? overrideFolder : pickSmartDefaultIsoFolder()
         };
         final String[] selectedFs = new String[]{"dir_exfat"};
+        final boolean[] rwEnabled = new boolean[]{true};
         final boolean[] usb3Enabled = new boolean[]{false};
         final boolean[] appendEnabled = new boolean[]{false};
         final boolean[] compositeEnabled = new boolean[]{false};
@@ -2816,6 +2817,20 @@ public final class MainActivity extends Activity {
         }
         refreshFsCards.run();
 
+        // 2.5 Prominent Read-Write Host Folder Sync Switch (default ON!)
+        LinearLayout rwBox = new LinearLayout(this);
+        rwBox.setOrientation(LinearLayout.VERTICAL);
+        rwBox.setBackground(makeRounded(C_GREEN_BG, dp(10), dp(1), C_GREEN_BORDER));
+        rwBox.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout.LayoutParams rwlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rwlp.topMargin = dp(10);
+        rwBox.setLayoutParams(rwlp);
+        addDialogSwitch(rwBox,
+                getString(R.string.folder_rw_title), getString(R.string.folder_rw_desc),
+                rwEnabled[0], v -> rwEnabled[0] = v);
+        box.addView(rwBox);
+
         // 3. Collapsible Advanced Options
         final TextView advToggle = new TextView(this);
         advToggle.setText(getString(R.string.adv_options_closed));
@@ -2856,8 +2871,9 @@ public final class MainActivity extends Activity {
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
                     boolean append = appendEnabled[0];
                     int targetLun = append ? findFirstFreeLun() : 0;
+                    boolean ro = !rwEnabled[0];
                     runAction(getString(R.string.toast_mounting),
-                            () -> mClient.mount(selectedDir[0], targetLun, selectedFs[0], true, strategy, usbSpeed, append));
+                            () -> mClient.mount(selectedDir[0], targetLun, selectedFs[0], ro, strategy, usbSpeed, append));
                 })
                 .setNegativeButton(getString(R.string.action_cancel), null)
                 .show();
@@ -3472,9 +3488,18 @@ public final class MainActivity extends Activity {
 
     private String formatDriveModeLabel(String dm, boolean ro) {
         if ("ventoy".equals(dm)) return getString(R.string.mode_ventoy_title);
-        if ("dir_exfat".equals(dm)) return getString(R.string.mode_dir_exfat_title);
-        if ("dir_fat32".equals(dm)) return getString(R.string.mode_dir_fat32_title);
-        if ("fat32".equals(dm)) return getString(R.string.mode_fat32_title);
+        if ("dir_exfat".equals(dm)) {
+            return getString(R.string.mode_dir_exfat_title) + " · "
+                    + getString(ro ? R.string.mode_ro_disk : R.string.mode_rw_disk);
+        }
+        if ("dir_fat32".equals(dm)) {
+            return getString(R.string.mode_dir_fat32_title) + " · "
+                    + getString(ro ? R.string.mode_ro_disk : R.string.mode_rw_disk);
+        }
+        if ("fat32".equals(dm)) {
+            return ro ? getString(R.string.mode_fat32_title)
+                    : (getString(R.string.mode_fat32_title) + " · " + getString(R.string.mode_rw_disk));
+        }
         if ("dvd".equals(dm)) return getString(R.string.mode_dvd_title);
         return getString(ro ? R.string.mode_ro_disk : R.string.mode_rw_disk);
     }

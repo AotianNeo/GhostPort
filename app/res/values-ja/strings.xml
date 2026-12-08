@@ -200,4 +200,6 @@
     <string name="mode_dir_fat32_desc">UEFI・旧 PC 向け最高互換（1 ファイル 4 GB 未満）</string>
     <string name="mode_ventoy_title">仮想 Ventoy</string>
     <string name="action_mount_folder">フォルダをマウント</string>
+    <string name="folder_rw_title">書き込みを許可（フォルダへ同期）</string>
+    <string name="folder_rw_desc">PC からの作成・編集・名前変更・削除を端末フォルダへ自動反映</string>
 </resources>

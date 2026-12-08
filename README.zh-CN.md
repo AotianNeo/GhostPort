@@ -54,7 +54,7 @@
 ## 核心功能
 
 - **虚拟 Ventoy 模式** — 指向手机里的 ISO 文件夹，插上电脑直接进入 Ventoy 菜单选择启动哪个系统，无需在手机端逐个切换，无需复制或解压 ISO，支持大于 4 GB 镜像及 UEFI / 传统 BIOS 双启。
-- **任意文件夹映射为虚拟 U 盘** — 零拷贝将手机任意文件夹直接映射为标准 **exFAT**（支持 >4 GB 大文件）或 **FAT32** 虚拟磁盘，Windows 分配真实盘符、macOS 访达免驱直挂、Linux / BIOS / UEFI 通用识别。
+- **任意文件夹映射为可读写虚拟 U 盘** — 零拷贝将手机任意文件夹直接映射为标准 **exFAT**（支持 >4 GB 大文件）或 **FAT32** 虚拟磁盘，支持只读或**可写实时同步落盘**，Windows 分配真实盘符、macOS 访达免驱直挂、Linux / BIOS / UEFI 通用识别。
 - **零拷贝 ISO 与多 LUN 挂载** — 直接挂载原始 Windows、Linux 与 WinPE 镜像为虚拟 FAT32 启动盘、DVD-ROM 光驱或原始硬盘（最多 8 个 LUN），内置手机端空白镜像创建。
 - **1000 Hz Windows / Mac 触控板与全键盘** — 原生模拟 **Windows 精确式触控板**、**Apple 妙控板 2**（支持 macOS 原生手势与双指惯性滚动）以及 BIOS 通用键鼠，配备完整 **F1–F12** 功能键与粘滞修饰键。
 - **全模式 USB 与供电控制** — 一键切换仅充电、MTP、PTP、RNDIS 与 macOS 免驱 NCM 网卡，支持插线停充保护电池与下拉快捷磁贴。
@@ -80,9 +80,9 @@ ghostport status
 ghostport ventoy install auto
 ghostport ventoy mount /sdcard/GhostPort
 
-# 将任意文件夹零拷贝映射为虚拟 exFAT 或 FAT32 U 盘
-ghostport mount-dir /sdcard/Download --exfat
-ghostport mount-dir /sdcard/GhostPort --fat32
+# 将任意文件夹映射为可读写虚拟 exFAT 或 FAT32 U 盘（去掉 --rw 则为只读）
+ghostport mount-dir /sdcard/Download --exfat --rw
+ghostport mount-dir /sdcard/GhostPort --fat32 --rw
 
 # 直接挂载 ISO 或弹出全部虚拟驱动器
 ghostport mount /sdcard/GhostPort/Win11.iso --fat32

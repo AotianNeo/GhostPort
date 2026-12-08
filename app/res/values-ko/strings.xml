@@ -200,4 +200,6 @@
     <string name="mode_dir_fat32_desc">UEFI 및 구형 PC 호환성 최우선 (단일 파일 4 GB 미만)</string>
     <string name="mode_ventoy_title">가상 Ventoy</string>
     <string name="action_mount_folder">폴더 마운트</string>
+    <string name="folder_rw_title">쓰기 허용 (폴더 자동 동기화)</string>
+    <string name="folder_rw_desc">PC의 파일 생성·수정·이름 변경·삭제를 이 폴더에 자동 반영합니다</string>
 </resources>

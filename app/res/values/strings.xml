@@ -200,4 +200,6 @@
     <string name="mode_dir_fat32_desc">Maximum compatibility for UEFI &amp; legacy devices (&lt;4 GB per file)</string>
     <string name="mode_ventoy_title">Virtual Ventoy</string>
     <string name="action_mount_folder">Mount Folder</string>
+    <string name="folder_rw_title">Allow Write Access (Sync to Folder)</string>
+    <string name="folder_rw_desc">Writes, renames &amp; deletes from PC sync directly back into this folder</string>
 </resources>
