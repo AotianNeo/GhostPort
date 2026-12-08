@@ -402,11 +402,14 @@ public final class MainActivity extends Activity {
             st.put("luns", luns);
             st.put("ventoy_ready", true);
             st.put("ventoy_version", "1.1.19");
+            st.put("net_mode", "ncm");
+            st.put("adb_active", true);
+            st.put("mtp_active", false);
             st.put("image_dirs", dirs);
             st.put("default_image_dir", "/sdcard/GhostPort");
             st.put("scan_recursive", true);
             st.put("rndis_ip", "");
-            st.put("ncm_ip", "");
+            st.put("ncm_ip", "192.168.42.129");
             st.put("charge_suspended", false);
             st.put("battery_pct", "92");
             st.put("battery_status", "USB");
@@ -740,11 +743,14 @@ public final class MainActivity extends Activity {
         int lunCount = luns != null ? luns.length() : 0;
         boolean hidActive = mLastStatus.optBoolean("hid_active", false);
         String hidMode = mLastStatus.optString("hid_mode", "mouse");
+        String netMode = mLastStatus.optString("net_mode", "none");
+        boolean adbActive = mLastStatus.optBoolean("adb_active", false);
+        boolean mtpActive = mLastStatus.optBoolean("mtp_active", false);
 
         String txt;
         int col;
+        List<String> comboParts = new ArrayList<>();
         if (lunCount > 0) {
-            String spd = "ss".equals(usbSpeed) ? "USB 3.0" : "USB 2.0";
             JSONObject first = luns.optJSONObject(0);
             String dm = first != null
                     ? first.optString("drive_mode", first.optBoolean("cdrom", false) ? "dvd" : "hdd")
@@ -753,21 +759,39 @@ public final class MainActivity extends Activity {
                     : ("dir_exfat".equals(dm) ? "exFAT"
                     : ("dir_fat32".equals(dm) || "fat32".equals(dm) ? "FAT32"
                     : ("dvd".equals(dm) ? "DVD" : getString(R.string.boot_type_disk))));
-            String base = lunCount > 1
-                    ? getString(R.string.status_mounted_n, lunCount)
-                    : (dmShort + " · " + spd);
-            txt = hidActive ? (base + " + HID") : base;
+            comboParts.add(lunCount > 1 ? getString(R.string.status_mounted_n, lunCount) : dmShort);
+        }
+        if ("ncm".equals(netMode)) comboParts.add("NCM");
+        else if ("rndis".equals(netMode)) comboParts.add("RNDIS");
+        if (mtpActive) comboParts.add("MTP");
+        if (hidActive) comboParts.add("HID");
+        if (adbActive) comboParts.add("ADB");
+
+        if (comboParts.size() > 1) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < comboParts.size(); i++) {
+                if (i > 0) sb.append(" + ");
+                sb.append(comboParts.get(i));
+            }
+            txt = sb.toString();
+            col = C_GREEN;
+        } else if (lunCount > 0) {
+            String spd = "ss".equals(usbSpeed) ? "USB 3.0" : "USB 2.0";
+            txt = comboParts.get(0) + " · " + spd;
             col = C_GREEN;
         } else if (hidActive) {
             txt = getHidStatusText(hidMode);
             col = C_GREEN;
-        } else if ("rndis".equals(mode)) {
+        } else if ("rndis".equals(mode) || "rndis".equals(netMode)) {
             txt = getString(R.string.status_rndis);
             col = C_CYAN;
-        } else if ("ncm".equals(mode)) {
+        } else if ("ncm".equals(mode) || "ncm".equals(netMode)) {
             txt = getString(R.string.status_ncm);
             col = C_CYAN;
-        } else if ("mtp".equals(mode)) {
+        } else if (adbActive) {
+            txt = getString(R.string.status_adb);
+            col = C_INDIGO;
+        } else if ("mtp".equals(mode) || mtpActive) {
             txt = getString(R.string.status_mtp);
             col = C_INDIGO;
         } else if ("ptp".equals(mode)) {
@@ -1994,22 +2018,44 @@ public final class MainActivity extends Activity {
 
     private void renderSystemTab() {
         String activeMode = mLastStatus.optString("active_mode", "charging");
+        String netMode = mLastStatus.optString("net_mode", "none");
+        boolean adbActive = mLastStatus.optBoolean("adb_active", false);
+        boolean mtpActive = mLastStatus.optBoolean("mtp_active", false);
         String rndisIp = mLastStatus.optString("rndis_ip", "");
         String ncmIp = mLastStatus.optString("ncm_ip", "");
 
-        // 1. USB Modes Chip Grid
+        // 1. Multi-Mode USB Combiner Card (NCM / RNDIS / ADB / MTP stack freely on top of Ventoy & Virtual Drives!)
         LinearLayout modeCard = makeCard(dp(14), dp(12));
         modeCard.addView(makeSectionTitle(getString(R.string.sys_usb_modes)));
+
+        TextView comboSub = new TextView(this);
+        comboSub.setText(getString(R.string.sys_combo_desc));
+        comboSub.setTextColor(C_MUTED);
+        comboSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        comboSub.setPadding(0, dp(3), 0, dp(2));
+        modeCard.addView(comboSub);
 
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams r1lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r1lp.topMargin = dp(10);
+        r1lp.topMargin = dp(8);
         row1.setLayoutParams(r1lp);
-        addModeChip(row1, "charging", getString(R.string.sys_mode_charging), "charging".equals(activeMode), C_AMBER, true);
-        addModeChip(row1, "mtp", getString(R.string.sys_mode_mtp), "mtp".equals(activeMode), C_INDIGO, true);
-        addModeChip(row1, "ptp", getString(R.string.sys_mode_ptp), "ptp".equals(activeMode), C_INDIGO, false);
+        addCompositeToggleChip(row1, getString(R.string.sys_mode_ncm), "ncm".equals(netMode), C_GREEN, true, () -> {
+            JSONObject patch = new JSONObject();
+            try { patch.put("net", "ncm".equals(netMode) ? "none" : "ncm"); } catch (Exception ignored) {}
+            toggleCompositeAction(patch, "net_mode", "ncm".equals(netMode) ? "none" : "ncm");
+        });
+        addCompositeToggleChip(row1, getString(R.string.sys_mode_rndis), "rndis".equals(netMode), C_CYAN, true, () -> {
+            JSONObject patch = new JSONObject();
+            try { patch.put("net", "rndis".equals(netMode) ? "none" : "rndis"); } catch (Exception ignored) {}
+            toggleCompositeAction(patch, "net_mode", "rndis".equals(netMode) ? "none" : "rndis");
+        });
+        addCompositeToggleChip(row1, getString(R.string.sys_mode_adb), adbActive, C_INDIGO, false, () -> {
+            JSONObject patch = new JSONObject();
+            try { patch.put("adb", !adbActive); } catch (Exception ignored) {}
+            toggleCompositeAction(patch, "adb_active", !adbActive);
+        });
         modeCard.addView(row1);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -2018,11 +2064,16 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         r2lp.topMargin = dp(8);
         row2.setLayoutParams(r2lp);
-        addModeChip(row2, "rndis", getString(R.string.sys_mode_rndis), "rndis".equals(activeMode), C_CYAN, true);
-        addModeChip(row2, "ncm", getString(R.string.sys_mode_ncm), "ncm".equals(activeMode), C_GREEN, false);
+        addCompositeToggleChip(row2, getString(R.string.sys_mode_mtp), mtpActive, C_INDIGO, true, () -> {
+            JSONObject patch = new JSONObject();
+            try { patch.put("mtp", !mtpActive); } catch (Exception ignored) {}
+            toggleCompositeAction(patch, "mtp_active", !mtpActive);
+        });
+        addModeChip(row2, "ptp", getString(R.string.sys_mode_ptp), "ptp".equals(activeMode), C_INDIGO, true);
+        addModeChip(row2, "charging", getString(R.string.sys_mode_charging), "charging".equals(activeMode), C_AMBER, false);
         modeCard.addView(row2);
 
-        if ("rndis".equals(activeMode) && !rndisIp.isEmpty()) {
+        if ("rndis".equals(netMode) && !rndisIp.isEmpty()) {
             TextView ipTv = new TextView(this);
             ipTv.setText("rndis0: " + rndisIp);
             ipTv.setTextColor(C_CYAN);
@@ -2030,7 +2081,7 @@ public final class MainActivity extends Activity {
             ipTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             ipTv.setPadding(0, dp(8), 0, 0);
             modeCard.addView(ipTv);
-        } else if ("ncm".equals(activeMode) && !ncmIp.isEmpty()) {
+        } else if ("ncm".equals(netMode) && !ncmIp.isEmpty()) {
             TextView ipTv = new TextView(this);
             ipTv.setText("ncm0: " + ncmIp);
             ipTv.setTextColor(C_GREEN);
@@ -2292,6 +2343,36 @@ public final class MainActivity extends Activity {
             row.addView(chip);
         }
         parent.addView(row);
+    }
+
+    private void toggleCompositeAction(JSONObject patch, String demoKey, Object demoVal) {
+        if (mDemoMode) {
+            try {
+                mLastStatus.put(demoKey, demoVal);
+                updateStatusPill();
+                renderCurrentTab();
+            } catch (Exception ignored) {}
+            return;
+        }
+        runAction(getString(R.string.toast_switching), () -> mClient.updateComposite(patch));
+    }
+
+    private void addCompositeToggleChip(LinearLayout parent, String label, boolean active, int accent,
+                                        boolean addRightMargin, Runnable onTap) {
+        TextView chip = new TextView(this);
+        chip.setText(active ? ("✓ " + label) : label);
+        chip.setGravity(Gravity.CENTER);
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+        chip.setTypeface(Typeface.DEFAULT_BOLD);
+        chip.setTextColor(active ? C_WHITE : C_TEXT);
+        chip.setMinHeight(dp(44));
+        chip.setPadding(dp(6), dp(9), dp(6), dp(9));
+        chip.setBackground(makeRounded(active ? accent : C_SURFACE_ALT, dp(10), dp(1), active ? accent : C_BORDER));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        if (addRightMargin) lp.rightMargin = dp(8);
+        chip.setLayoutParams(lp);
+        chip.setOnClickListener(v -> onTap.run());
+        parent.addView(chip);
     }
 
     private void addModeChip(LinearLayout parent, String modeKey, String label, boolean active, int accent, boolean addRightMargin) {
@@ -2563,8 +2644,13 @@ public final class MainActivity extends Activity {
         final String[] selectedDir = new String[]{
                 (overrideFolder != null && !overrideFolder.isEmpty()) ? overrideFolder : pickSmartDefaultIsoFolder()
         };
+        final boolean[] rwEnabled = new boolean[]{false};
         final boolean[] usb3Enabled = new boolean[]{false};
-        final boolean[] compositeEnabled = new boolean[]{false};
+        final String[] comboNet = new String[]{mLastStatus.optString("net_mode", "none")};
+        final boolean[] comboAdb = new boolean[]{mLastStatus.optBoolean("adb_active", false)};
+        final boolean[] comboPtp = new boolean[]{
+                mLastStatus.optBoolean("hid_active", false) && "ptp".equals(mLastStatus.optString("hid_mode", ""))
+        };
 
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
@@ -2661,6 +2747,23 @@ public final class MainActivity extends Activity {
 
         addQuickFolderChips(box, selectedDir, dirPathTv);
 
+        // 2.5 Optional Writable Ventoy Partition 1 Toggle (MBR + VTOYEFI stay protected!)
+        LinearLayout vRwBox = new LinearLayout(this);
+        vRwBox.setOrientation(LinearLayout.VERTICAL);
+        vRwBox.setBackground(makeRounded(C_GREEN_BG, dp(10), dp(1), C_GREEN_BORDER));
+        vRwBox.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout.LayoutParams vrwlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vrwlp.topMargin = dp(10);
+        vRwBox.setLayoutParams(vrwlp);
+        addDialogSwitch(vRwBox,
+                getString(R.string.ventoy_rw_title), getString(R.string.ventoy_rw_desc),
+                rwEnabled[0], v -> rwEnabled[0] = v);
+        box.addView(vRwBox);
+
+        // 2.8 Multi-Mode USB Composite Chips (NCM · RNDIS · ADB · Win PTP)
+        addCompositeCoEnableRow(box, comboNet, comboAdb, comboPtp);
+
         // 3. Clean Options
         LinearLayout optBox = new LinearLayout(this);
         optBox.setOrientation(LinearLayout.VERTICAL);
@@ -2674,9 +2777,6 @@ public final class MainActivity extends Activity {
         addDialogSwitch(optBox,
                 getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
                 usb3Enabled[0], v -> usb3Enabled[0] = v);
-        addDialogSwitch(optBox,
-                getString(R.string.adv_composite_title), getString(R.string.adv_composite_desc),
-                compositeEnabled[0], v -> compositeEnabled[0] = v);
         box.addView(optBox);
 
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
@@ -2687,10 +2787,14 @@ public final class MainActivity extends Activity {
                         toast(getString(R.string.ventoy_install_first));
                         return;
                     }
-                    String strategy = compositeEnabled[0] ? "composite" : "pure";
+                    boolean hasExtras = !"none".equals(comboNet[0]) || comboAdb[0] || comboPtp[0];
+                    String strategy = hasExtras ? "composite" : "pure";
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
+                    boolean ro = !rwEnabled[0];
+                    String hidVal = comboPtp[0] ? "ptp" : "none";
                     runAction(getString(R.string.toast_mounting),
-                            () -> mClient.mount(selectedDir[0], 0, "ventoy", true, strategy, usbSpeed, false));
+                            () -> mClient.mountWithExtras(selectedDir[0], 0, "ventoy", ro, strategy, usbSpeed, false,
+                                    comboNet[0], comboAdb[0], false, hidVal));
                 })
                 .setNegativeButton(getString(R.string.action_cancel), null);
         dlgRef[0] = builder.show();
@@ -2704,7 +2808,11 @@ public final class MainActivity extends Activity {
         final boolean[] rwEnabled = new boolean[]{true};
         final boolean[] usb3Enabled = new boolean[]{false};
         final boolean[] appendEnabled = new boolean[]{false};
-        final boolean[] compositeEnabled = new boolean[]{false};
+        final String[] comboNet = new String[]{mLastStatus.optString("net_mode", "none")};
+        final boolean[] comboAdb = new boolean[]{mLastStatus.optBoolean("adb_active", false)};
+        final boolean[] comboPtp = new boolean[]{
+                mLastStatus.optBoolean("hid_active", false) && "ptp".equals(mLastStatus.optString("hid_mode", ""))
+        };
 
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
@@ -2831,6 +2939,9 @@ public final class MainActivity extends Activity {
                 rwEnabled[0], v -> rwEnabled[0] = v);
         box.addView(rwBox);
 
+        // 2.8 Multi-Mode USB Composite Chips (NCM · RNDIS · ADB · Win PTP)
+        addCompositeCoEnableRow(box, comboNet, comboAdb, comboPtp);
+
         // 3. Collapsible Advanced Options
         final TextView advToggle = new TextView(this);
         advToggle.setText(getString(R.string.adv_options_closed));
@@ -2852,9 +2963,6 @@ public final class MainActivity extends Activity {
         addDialogSwitch(advBox,
                 getString(R.string.adv_append_title), getString(R.string.adv_append_desc),
                 appendEnabled[0], v -> appendEnabled[0] = v);
-        addDialogSwitch(advBox,
-                getString(R.string.adv_composite_title), getString(R.string.adv_composite_desc),
-                compositeEnabled[0], v -> compositeEnabled[0] = v);
         box.addView(advBox);
 
         advToggle.setOnClickListener(v -> {
@@ -2867,16 +2975,77 @@ public final class MainActivity extends Activity {
                 .setTitle(getString(R.string.folder_dialog_title))
                 .setView(sv)
                 .setPositiveButton(getString(R.string.action_mount_folder), (d, w) -> {
-                    String strategy = compositeEnabled[0] ? "composite" : "pure";
+                    boolean hasExtras = !"none".equals(comboNet[0]) || comboAdb[0] || comboPtp[0];
+                    String strategy = hasExtras ? "composite" : "pure";
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
                     boolean append = appendEnabled[0];
                     int targetLun = append ? findFirstFreeLun() : 0;
                     boolean ro = !rwEnabled[0];
+                    String hidVal = comboPtp[0] ? "ptp" : "none";
                     runAction(getString(R.string.toast_mounting),
-                            () -> mClient.mount(selectedDir[0], targetLun, selectedFs[0], ro, strategy, usbSpeed, append));
+                            () -> mClient.mountWithExtras(selectedDir[0], targetLun, selectedFs[0], ro, strategy, usbSpeed, append,
+                                    comboNet[0], comboAdb[0], false, hidVal));
                 })
                 .setNegativeButton(getString(R.string.action_cancel), null)
                 .show();
+    }
+
+    private void addCompositeCoEnableRow(LinearLayout parent, final String[] comboNet,
+                                         final boolean[] comboAdb, final boolean[] comboPtp) {
+        TextView lbl = new TextView(this);
+        lbl.setText(getString(R.string.combo_with_label));
+        lbl.setTextColor(C_MUTED);
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        lbl.setTypeface(Typeface.DEFAULT_BOLD);
+        lbl.setPadding(0, dp(10), 0, dp(6));
+        parent.addView(lbl);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+
+        final TextView[] chips = new TextView[4];
+        final String[] labels = new String[]{"NCM", "RNDIS", "ADB", "Win PTP"};
+        final int[] accents = new int[]{C_GREEN, C_CYAN, C_INDIGO, C_CYAN};
+
+        final Runnable refreshChips = () -> {
+            boolean[] states = new boolean[]{
+                    "ncm".equals(comboNet[0]),
+                    "rndis".equals(comboNet[0]),
+                    comboAdb[0],
+                    comboPtp[0]
+            };
+            for (int i = 0; i < 4; i++) {
+                boolean on = states[i];
+                chips[i].setText(on ? ("✓ " + labels[i]) : labels[i]);
+                chips[i].setTextColor(on ? C_WHITE : C_TEXT);
+                chips[i].setBackground(makeRounded(
+                        on ? accents[i] : C_SURFACE_ALT, dp(9), dp(1), on ? accents[i] : C_BORDER_STRONG));
+            }
+        };
+
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            TextView tv = new TextView(this);
+            tv.setGravity(Gravity.CENTER);
+            tv.setSingleLine(true);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setPadding(dp(4), dp(8), dp(4), dp(8));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < 3) lp.rightMargin = dp(6);
+            tv.setLayoutParams(lp);
+            tv.setOnClickListener(v -> {
+                if (idx == 0) comboNet[0] = "ncm".equals(comboNet[0]) ? "none" : "ncm";
+                else if (idx == 1) comboNet[0] = "rndis".equals(comboNet[0]) ? "none" : "rndis";
+                else if (idx == 2) comboAdb[0] = !comboAdb[0];
+                else if (idx == 3) comboPtp[0] = !comboPtp[0];
+                refreshChips.run();
+            });
+            chips[i] = tv;
+            row.addView(tv);
+        }
+        refreshChips.run();
+        parent.addView(row);
     }
 
     private void addQuickFolderChips(LinearLayout parent, final String[] selectedDir, final TextView dirPathTv) {
@@ -3487,7 +3656,10 @@ public final class MainActivity extends Activity {
     // ==================== Light-Mode UI Helpers ====================
 
     private String formatDriveModeLabel(String dm, boolean ro) {
-        if ("ventoy".equals(dm)) return getString(R.string.mode_ventoy_title);
+        if ("ventoy".equals(dm)) {
+            return getString(R.string.mode_ventoy_title) + " · "
+                    + getString(ro ? R.string.mode_ro_disk : R.string.mode_rw_disk);
+        }
         if ("dir_exfat".equals(dm)) {
             return getString(R.string.mode_dir_exfat_title) + " · "
                     + getString(ro ? R.string.mode_ro_disk : R.string.mode_rw_disk);

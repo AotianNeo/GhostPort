@@ -82,6 +82,10 @@ func CheckVentoyPayload(ventoyDir string) (ready bool, version string, err error
 // exposing all ISOs/IMGs/WIMs inside isoDir as Partition 1 (Zero-Copy exFAT) alongside
 // official Ventoy VTOYEFI as Partition 2.
 func NewVirtualVentoyBackend(isoDir, ventoyDir string) (*VirtualVentoyBackend, error) {
+	return NewVirtualVentoyBackendWithOpts(isoDir, ventoyDir, 0)
+}
+
+func NewVirtualVentoyBackendWithOpts(isoDir, ventoyDir string, extraFreeBytes int64) (*VirtualVentoyBackend, error) {
 	if ventoyDir == "" {
 		ventoyDir = "/data/adb/ghostport/ventoy"
 	}
@@ -109,7 +113,7 @@ func NewVirtualVentoyBackend(isoDir, ventoyDir string) (*VirtualVentoyBackend, e
 		return nil, err
 	}
 	pool := NewHostFilePool(tree.Files)
-	part1, err := NewVirtualExFATPartition(tree, pool, ventoyPart1StartLBA, "Ventoy")
+	part1, err := NewVirtualExFATPartitionWithOpts(tree, pool, ventoyPart1StartLBA, "Ventoy", extraFreeBytes)
 	if err != nil {
 		_ = pool.Close()
 		_ = efiFile.Close()
@@ -133,6 +137,50 @@ func NewVirtualVentoyBackend(isoDir, ventoyDir string) (*VirtualVentoyBackend, e
 	}
 	vb.buildMBR(bootImg, isoDir)
 	return vb, nil
+}
+
+// NewWritableVirtualVentoyBackend creates a WRITABLE Virtual Ventoy dual-partition USB drive:
+//   - Partition 1 (Zero-Copy Virtual exFAT) is fully read-write with real-time atomic write-back
+//     into isoDir (drop new ISOs, edit ventoy/ventoy.json, rename/delete ISOs straight from PC!).
+//   - MBR (Sector 0), core.img (Sectors 1..2047), and Partition 2 (32 MiB VTOYEFI) are protected:
+//     any transient OS metadata touches stay in the ephemeral CoW overlay and NEVER corrupt
+//     the permanent official Ventoy core files on Android!
+func NewWritableVirtualVentoyBackend(isoDir, ventoyDir string) (*WritableVirtualBackend, error) {
+	freeBytes := calcWritableFreeBytes(isoDir, 64*1024*1024*1024)
+	return NewWritableVirtualVentoyBackendWithFree(isoDir, ventoyDir, freeBytes)
+}
+
+func NewWritableVirtualVentoyBackendWithFree(isoDir, ventoyDir string, extraFreeBytes int64) (*WritableVirtualBackend, error) {
+	base, err := NewVirtualVentoyBackendWithOpts(isoDir, ventoyDir, extraFreeBytes)
+	if err != nil {
+		return nil, err
+	}
+	initClus := collectInitialExFATFileClus(base.part1)
+	part1StartByte := int64(ventoyPart1StartLBA) * exfatBytesPerSec
+	heapStartByte := part1StartByte + int64(base.part1.clusterHeapOffset)*exfatBytesPerSec
+
+	clusToByte := func(clus uint32) int64 {
+		return heapStartByte + int64(clus-2)*base.part1.clusterBytes
+	}
+	parser := func(ov *SparseBlockOverlay) (map[string]*virtFsEntry, error) {
+		return parseExFATTree(ov, part1StartByte)
+	}
+
+	wb, err := NewFolderWritableBackend(
+		base,
+		base.part1.tree,
+		base.pool,
+		"Ventoy("+base.ventoyVersion+")-RW",
+		base.part1.clusterBytes,
+		clusToByte,
+		parser,
+		initClus,
+	)
+	if err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	return wb, nil
 }
 
 func (v *VirtualVentoyBackend) buildMBR(bootImg []byte, isoDir string) {

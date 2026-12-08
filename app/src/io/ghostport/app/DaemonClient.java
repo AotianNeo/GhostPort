@@ -117,6 +117,12 @@ public final class DaemonClient {
 
     public ApiResult mount(String path, int lun, String driveMode, boolean ro,
                            String strategy, String usbSpeed, boolean append) {
+        return mountWithExtras(path, lun, driveMode, ro, strategy, usbSpeed, append, null, null, null, null);
+    }
+
+    public ApiResult mountWithExtras(String path, int lun, String driveMode, boolean ro,
+                                     String strategy, String usbSpeed, boolean append,
+                                     String netMode, Boolean adbOn, Boolean mtpOn, String hidMode) {
         try {
             JSONObject o = new JSONObject();
             o.put("path", path);
@@ -128,10 +134,18 @@ public final class DaemonClient {
             o.put("usb_speed", usbSpeed != null ? usbSpeed : "hs");
             o.put("engine", "auto");
             o.put("append", append);
+            if (netMode != null) o.put("net", netMode);
+            if (adbOn != null) o.put("adb", adbOn);
+            if (mtpOn != null) o.put("mtp", mtpOn);
+            if (hidMode != null) o.put("hid_mode", hidMode);
             return call("POST", "/api/mount", o, 25000);
         } catch (Exception e) {
             return new ApiResult(false, 0, null, e.getMessage());
         }
+    }
+
+    public ApiResult updateComposite(JSONObject patch) {
+        return call("POST", "/api/composite", patch != null ? patch : new JSONObject(), 22000);
     }
 
     public ApiResult unmount(int lun) {

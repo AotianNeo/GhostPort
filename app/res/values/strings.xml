@@ -202,4 +202,10 @@
     <string name="action_mount_folder">Mount Folder</string>
     <string name="folder_rw_title">Allow Write Access (Sync to Folder)</string>
     <string name="folder_rw_desc">Writes, renames &amp; deletes from PC sync directly back into this folder</string>
+    <string name="ventoy_rw_title">Allow Write Access (Drop / Edit ISOs)</string>
+    <string name="ventoy_rw_desc">Partition 1 syncs back to the ISO folder; Ventoy boot &amp; EFI stay protected</string>
+    <string name="combo_with_label">Combine With (Multi-Mode USB)</string>
+    <string name="sys_mode_adb">ADB Debug</string>
+    <string name="sys_combo_desc">Toggle NCM, RNDIS, ADB, or MTP alongside Ventoy / Virtual Drives (tap Charging Only to reset)</string>
+    <string name="status_adb">ADB Debug</string>
 </resources>

@@ -19,6 +19,7 @@ import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.os.SystemProperties;
 import android.os.UserHandle;
+import android.provider.Settings;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -80,7 +81,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.1.0";
+    public static final String VERSION = "1.2.0";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
     private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
@@ -124,6 +125,9 @@ public final class UsbCtl {
     private static final String FFS_HID_MNT_DIR = "/dev/usb-ffs/gphid";
     private static final String LUN0_DIR = MSC_FUNC_DIR + "/lun.0";
     private static final String NCM_FUNC_DIR = GADGET_DIR + "/functions/ncm.gs6";
+    private static final String RNDIS_FUNC_DIR = GADGET_DIR + "/functions/gsi.rndis";
+    private static final String ADB_FUNC_DIR = GADGET_DIR + "/functions/ffs.adb";
+    private static final String MTP_FUNC_DIR = GADGET_DIR + "/functions/ffs.mtp";
 
     private static final String MCA_INPUT_SUSPEND = "/sys/devices/platform/soc/soc:mca_charge_interface/input_suspend";
     private static final String MCA_SUSPEND_STATUS = "/sys/devices/platform/soc/soc:mca_charge_interface/suspend_status";
@@ -200,6 +204,11 @@ public final class UsbCtl {
     private volatile boolean mHidActive = false;
     private volatile String mHidMode = "none";         // "none", "mouse", "ptp", "apple"
     private volatile boolean mHidComposite = false;
+    private volatile String mNetMode = "none";         // "none", "ncm", "rndis"
+    private volatile boolean mAdbEnabled = false;
+    private volatile boolean mMtpEnabled = false;
+    private volatile boolean mStartedAdbdByUs = false;
+    private volatile boolean mCompositeCustomActive = false;
     private volatile boolean mTransitioning = false;
     private volatile List<LunSpec> mActiveLuns = new ArrayList<>();
 
@@ -241,7 +250,7 @@ public final class UsbCtl {
             this.kernelPath = kernelPath;
             this.driveMode = normalizeDriveMode(driveMode, false);
             this.cdrom = "dvd".equals(this.driveMode);
-            this.ro = this.cdrom || "ventoy".equals(this.driveMode) || ro;
+            this.ro = this.cdrom || ro;
         }
 
         public LunSpec(int lun, String displayPath, String kernelPath, boolean cdrom, boolean ro) {
@@ -279,10 +288,19 @@ public final class UsbCtl {
     private static String normalizeHidMode(String rawMode) {
         if (rawMode == null || rawMode.trim().isEmpty()) return "ptp";
         String m = rawMode.trim().toLowerCase(Locale.ROOT);
+        if ("none".equals(m) || "off".equals(m)) return "none";
         if ("mouse".equals(m) || "universal".equals(m) || "boot".equals(m)) return "mouse";
         if ("apple".equals(m) || "magic".equals(m) || "mac".equals(m) || "trackpad2".equals(m)) return "apple";
         if ("ptp".equals(m) || "precision".equals(m) || "win".equals(m) || "windows".equals(m)) return "ptp";
         return "ptp";
+    }
+
+    private static String normalizeNetMode(String rawMode) {
+        if (rawMode == null || rawMode.trim().isEmpty()) return "none";
+        String m = rawMode.trim().toLowerCase(Locale.ROOT);
+        if ("ncm".equals(m) || "eth".equals(m) || "ethernet".equals(m)) return "ncm";
+        if ("rndis".equals(m) || "tether".equals(m)) return "rndis";
+        return "none";
     }
 
     public static void main(String[] args) {
@@ -728,7 +746,30 @@ public final class UsbCtl {
                     return errorMap("No valid LUN images provided", 400);
                 }
                 specs.sort(Comparator.comparingInt(a -> a.lun));
-                mountLunsInternal(specs, strategy, true, engine, usbSpeed, false);
+
+                // Support multi-mode composite extras directly in /api/mount (e.g. Ventoy + NCM + ADB + HID!)
+                boolean explicitExtras = req.containsKey("net") || req.containsKey("adb")
+                        || req.containsKey("mtp") || req.containsKey("hid_mode");
+                String wantNet = req.containsKey("net")
+                        ? normalizeNetMode(JsonUtil.str(req, "net", "none"))
+                        : ("composite".equals(strategy) ? mNetMode : "none");
+                boolean wantAdb = req.containsKey("adb")
+                        ? JsonUtil.bool(req, "adb", false)
+                        : ("composite".equals(strategy) && mAdbEnabled);
+                boolean wantMtp = req.containsKey("mtp")
+                        ? JsonUtil.bool(req, "mtp", false)
+                        : ("composite".equals(strategy) && mMtpEnabled);
+                String wantHid = req.containsKey("hid_mode")
+                        ? normalizeHidMode(JsonUtil.str(req, "hid_mode", "none"))
+                        : (("composite".equals(strategy) && mHidActive && !"apple".equals(mHidMode)) ? mHidMode : "none");
+                if ("apple".equals(wantHid)) wantHid = "none";
+
+                boolean anyCombo = !"none".equals(wantNet) || wantAdb || wantMtp || !"none".equals(wantHid);
+                if (explicitExtras || anyCombo) {
+                    applyCompositeGadgetLocked(specs, true, engine, usbSpeed, wantHid, wantNet, wantAdb, wantMtp);
+                } else {
+                    mountLunsInternal(specs, strategy, true, engine, usbSpeed, false);
+                }
                 Map<String, Object> res = buildStatusMap();
                 res.put("ok", true);
                 String modeLabel = describeDriveModeZh(specs.get(0).driveMode);
@@ -736,6 +777,35 @@ public final class UsbCtl {
                 String spdLabel = "ss".equals(mUsbSpeed) ? "USB 3.0" : "USB 2.0 兼容";
                 String engLabel = "ghostport_go".equals(mActiveEngine) ? "GhostPort Go" : "Kernel MSC";
                 res.put("message", "已挂载 " + specs.size() + " 个驱动器 [" + modeLabel + " " + rwLabel + " · " + spdLabel + " · " + engLabel + "]");
+                return res;
+            }
+            if ("POST".equals(method) && "/api/composite".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                synchronized (mUsbLock) {
+                    List<LunSpec> luns = mVirtualDriveActive ? new ArrayList<>(mActiveLuns) : new ArrayList<>();
+                    if (req.containsKey("storage") && !JsonUtil.bool(req, "storage", true)) {
+                        luns = new ArrayList<>();
+                    }
+                    String wantNet = req.containsKey("net")
+                            ? normalizeNetMode(JsonUtil.str(req, "net", "none"))
+                            : getEffectiveNetModeLocked();
+                    boolean wantAdb = req.containsKey("adb")
+                            ? JsonUtil.bool(req, "adb", false)
+                            : (mAdbEnabled || isAdbLinkedInConfig());
+                    boolean wantMtp = req.containsKey("mtp")
+                            ? JsonUtil.bool(req, "mtp", false)
+                            : (mMtpEnabled || (!mCompositeCustomActive && !mVirtualDriveActive && !mHidActive && "mtp".equals(detectCurrentAndroidMode())));
+                    String wantHid = req.containsKey("hid_mode")
+                            ? normalizeHidMode(JsonUtil.str(req, "hid_mode", "none"))
+                            : (mHidActive ? mHidMode : "none");
+                    String wantSpeed = req.containsKey("usb_speed")
+                            ? normalizeUsbSpeed(JsonUtil.str(req, "usb_speed", mUsbSpeed))
+                            : mUsbSpeed;
+                    applyCompositeGadgetLocked(luns, mManagedByRpc, mRequestedEngine, wantSpeed, wantHid, wantNet, wantAdb, wantMtp);
+                }
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("message", "已更新 USB 组合模式");
                 return res;
             }
             if ("POST".equals(method) && "/api/unmount".equals(path)) {
@@ -1110,7 +1180,7 @@ public final class UsbCtl {
                 }
             }
 
-            if (!mVirtualDriveActive && !mHidActive) {
+            if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive) {
                 if (curUdc.isEmpty()) {
                     mEmptyUdcTicks++;
                     long now = SystemClock.elapsedRealtime();
@@ -1126,7 +1196,7 @@ public final class UsbCtl {
         }
 
         // 2. Track physical cable disconnect to reset popup latch cleanly
-        if (!mVirtualDriveActive && !mHidActive && !mTransitioning && SystemClock.elapsedRealtime() >= mSuppressPopupUntil) {
+        if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive && !mTransitioning && SystemClock.elapsedRealtime() >= mSuppressPopupUntil) {
             if (!isPhysicalDeviceCableConnected()) {
                 mPhysDisconnectTicks++;
                 if (mPhysDisconnectTicks >= 4 && (mDialogShownForSession || mPendingPopupOnUnlock)) {
@@ -1214,8 +1284,7 @@ public final class UsbCtl {
             if ("ventoy".equals(normMode) && !isVentoyPayloadReady()) {
                 throw new IllegalArgumentException("Ventoy 引导核心未安装，请先下载官方 Ventoy 或导入本地压缩包");
             }
-            boolean effDirRo = "ventoy".equals(normMode) || ro;
-            return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, effDirRo);
+            return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, ro);
         }
         if (!isAllowedImagePath(canonical)) {
             throw new IllegalArgumentException("Path outside allowed storage directories: " + rawPath);
@@ -1539,7 +1608,7 @@ public final class UsbCtl {
                     }
                 }
 
-                if (!mVirtualDriveActive && !mHidActive) {
+                if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive) {
                     String prevMode = detectCurrentAndroidMode();
                     writeFileText(SAVED_MODE_PATH, prevMode);
                     saveOriginalSerialIfNeeded();
@@ -1717,20 +1786,433 @@ public final class UsbCtl {
         }
     }
 
+    // ==================== Unified Multi-Mode USB Composite Matrix ====================
+
+    private String getEffectiveNetModeLocked() {
+        if (!"none".equals(mNetMode)) return mNetMode;
+        if (isNcmLinkedInConfig()) return "ncm";
+        if (isRndisLinkedInConfig()) return "rndis";
+        if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive) {
+            String cur = detectCurrentAndroidMode();
+            if ("ncm".equals(cur) || "rndis".equals(cur)) return cur;
+        }
+        return "none";
+    }
+
+    private void ensureAdbReadyLocked() {
+        if (isAdbReady()) return;
+        try {
+            int prev = 0;
+            try {
+                prev = Settings.Global.getInt(mContext.getContentResolver(), Settings.Global.ADB_ENABLED, 0);
+            } catch (Throwable ignored) {
+            }
+            if (prev == 0) {
+                mStartedAdbdByUs = true;
+                try {
+                    Settings.Global.putInt(mContext.getContentResolver(), Settings.Global.ADB_ENABLED, 1);
+                } catch (Throwable t) {
+                    execQuiet("/system/bin/settings", "put", "global", "adb_enabled", "1");
+                }
+            }
+            execQuiet("/system/bin/start", "adbd");
+        } catch (Throwable t) {
+            log("ensureAdbReadyLocked note: " + t);
+        }
+        long deadline = SystemClock.elapsedRealtime() + 2800L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (isAdbReady()) {
+                log("adbd ready (/dev/usb-ffs/adb/ep1 present)");
+                return;
+            }
+            sleepQuiet(60L);
+        }
+        throw new IllegalStateException("无法启动 ADB 服务（/dev/usb-ffs/adb/ep1 未就绪），请确认系统允许开启 USB 调试");
+    }
+
+    private void restoreAdbSettingIfStartedByUs() {
+        if (!mStartedAdbdByUs) return;
+        mStartedAdbdByUs = false;
+        try {
+            Settings.Global.putInt(mContext.getContentResolver(), Settings.Global.ADB_ENABLED, 0);
+        } catch (Throwable t) {
+            execQuiet("/system/bin/settings", "put", "global", "adb_enabled", "0");
+        }
+        // Wait briefly for adbd shutdown & UsbDeviceManager callback to settle before HAL rebind
+        long deadline = SystemClock.elapsedRealtime() + 700L;
+        while (SystemClock.elapsedRealtime() < deadline && !findPidsByName("adbd").isEmpty()) {
+            sleepQuiet(50L);
+        }
+        sleepQuiet(150L);
+    }
+
+    private void ensureMtpReadyLocked() {
+        if (new File("/dev/usb-ffs/mtp/ep1").exists()) return;
+        // Kick stock Android MTP briefly so MtpService opens /dev/usb-ffs/mtp/ep0..ep3
+        resumeGadgetHal();
+        applyAndroidFunctionsWithFallback(FUNC_MTP);
+        long deadline = SystemClock.elapsedRealtime() + 2000L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (new File("/dev/usb-ffs/mtp/ep1").exists()) return;
+            sleepQuiet(60L);
+        }
+        if (!new File("/dev/usb-ffs/mtp/ep1").exists()) {
+            throw new IllegalStateException("MTP 服务未就绪（/dev/usb-ffs/mtp/ep1 缺失）");
+        }
+    }
+
+    /**
+     * Unified single-source-of-truth multi-mode USB Gadget composer.
+     * Supports arbitrary combinations of:
+     *   - Storage (Ventoy RO/RW, Virtual exFAT RO/RW, Virtual FAT32 RO/RW, ISO FAT32/DVD/HDD)
+     *   - USB Network (NCM driverless Ethernet or RNDIS USB Tethering)
+     *   - ADB Debugging (ffs.adb)
+     *   - MTP File Transfer (ffs.mtp)
+     *   - Precision HID (Win PTP + Keyboard, Universal Mouse + Keyboard, or standalone Apple Magic Trackpad 2)
+     */
+    private void applyCompositeGadgetLocked(
+            List<LunSpec> rawLuns,
+            boolean managedByRpc,
+            String requestedEngine,
+            String rawUsbSpeed,
+            String rawHidMode,
+            String rawNetMode,
+            boolean adbOn,
+            boolean mtpOn
+    ) {
+        synchronized (mUsbLock) {
+            List<LunSpec> specs = (rawLuns != null) ? new ArrayList<>(rawLuns) : new ArrayList<>();
+            boolean hasStorage = !specs.isEmpty();
+            String hidMode = (rawHidMode == null || rawHidMode.trim().isEmpty() || "none".equalsIgnoreCase(rawHidMode))
+                    ? "none" : normalizeHidMode(rawHidMode);
+            String netMode = normalizeNetMode(rawNetMode);
+            String normSpeed = normalizeUsbSpeed(rawUsbSpeed);
+
+            // Apple Magic Trackpad 2 (05AC:0265) MUST be standalone so macOS AppleMultitouchDevice binds cleanly
+            if ("apple".equals(hidMode)) {
+                specs.clear();
+                hasStorage = false;
+                netMode = "none";
+                adbOn = false;
+                mtpOn = false;
+            }
+
+            boolean hasHid = !"none".equals(hidMode);
+            boolean hasNet = !"none".equals(netMode);
+            if (!hasStorage && !hasHid && !hasNet && !adbOn && !mtpOn) {
+                exitVirtualDrivesInternal();
+                return;
+            }
+
+            // Pure MTP with zero GhostPort extras -> delegate to stock Android switch.
+            // Note: Keep NCM/RNDIS inside applyCompositeGadgetLocked when already in composite mode
+            // so TetheringManager stays armed, WINNCM stays written, and toggling ADB/Storage back on preserves NCM/RNDIS!
+            if (!hasStorage && !hasHid && !adbOn && mtpOn && !hasNet) {
+                switchAndroidModeDirect("mtp");
+                return;
+            }
+            if (!hasStorage && !hasHid && !adbOn && hasNet && !mtpOn && !mCompositeCustomActive) {
+                switchAndroidModeDirect(netMode);
+                return;
+            }
+
+            boolean useGoEngine = hasStorage && shouldUseGoEngine(specs, requestedEngine);
+
+            mTransitioning = true;
+            mSuppressPopupUntil = SystemClock.elapsedRealtime() + 8000L;
+            try {
+                String ctrl = getUsbController();
+                boolean alreadyOwned = mVirtualDriveActive || mHidActive || mCompositeCustomActive;
+                if (!alreadyOwned) {
+                    String prevMode = detectCurrentAndroidMode();
+                    writeFileText(SAVED_MODE_PATH, prevMode);
+                    saveOriginalSerialIfNeeded();
+                }
+
+                // 1. Stop any running FunctionFS engines BEFORE touching HAL or UDC=none (prevents functionfs_unbind deadlock)
+                mHid.closeAllStreams();
+                stopFfsStorageEngine(false);
+                stopFfsHidEngine(false);
+
+                // 2. Prepare Android system services (NCM/RNDIS tethering, MTP, ADB) BEFORE freezing HAL
+                if (hasNet) {
+                    boolean wantNcm = "ncm".equals(netMode);
+                    String targetIf = wantNcm ? "ncm0" : "rndis0";
+                    String otherIf = wantNcm ? "rndis0" : "ncm0";
+                    long wantNetFunc = wantNcm ? FUNC_NCM : FUNC_RNDIS;
+                    long curUsbFuncs = getCurrentFunctionsSafe();
+                    if (wantNcm) {
+                        ensureNcmFunctionReady();
+                    }
+                    boolean otherUp = isNetworkIfaceUp(otherIf) || ((curUsbFuncs & (wantNcm ? FUNC_RNDIS : FUNC_NCM)) != 0);
+                    boolean targetReady = ((curUsbFuncs & wantNetFunc) != 0)
+                            || (netMode.equals(mNetMode) && Files.exists(Paths.get("/sys/class/net", targetIf)))
+                            || (isNetworkIfaceUp(targetIf) && !getIfaceIpv4(targetIf).isEmpty());
+                    if (!targetReady || otherUp) {
+                        // Detach our FFS links before briefly resuming HAL for TetheringManager
+                        writeSilent(GADGET_DIR + "/UDC", "none");
+                        sleepQuiet(220L);
+                        clearConfigFunctionLinks();
+                        stopFfsStorageEngine(false);
+                        stopFfsHidEngine(false);
+                        resumeGadgetHal();
+                        if (otherUp) {
+                            parkAndroidUsbAtZero(wantNcm ? "rndis" : "ncm");
+                        }
+                        if (wantNcm) ensureNcmFunctionReady();
+                        startUsbTetheringClean(wantNcm ? TETHERING_NCM : TETHERING_USB, wantNcm ? FUNC_NCM : FUNC_RNDIS);
+                        long dl = SystemClock.elapsedRealtime() + 1800L;
+                        while (SystemClock.elapsedRealtime() < dl && !isNetworkIfaceUp(targetIf)) {
+                            sleepQuiet(60L);
+                        }
+                        log("Prepared USB network " + netMode + " (up=" + isNetworkIfaceUp(targetIf)
+                                + ", ip=" + getIfaceIpv4(targetIf) + ")");
+                    }
+                } else {
+                    // Stop leftover tethering if switching network OFF
+                    if (isNetworkIfaceUp("ncm0") || isNetworkIfaceUp("rndis0") || !"none".equals(mNetMode)) {
+                        String oldNet = isNetworkIfaceUp("ncm0") || "ncm".equals(mNetMode) ? "ncm" : "rndis";
+                        TetheringManager tm = getTetheringManager();
+                        if (tm != null) {
+                            try { tm.stopTethering("ncm".equals(oldNet) ? TETHERING_NCM : TETHERING_USB); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+
+                if (mtpOn) {
+                    ensureMtpReadyLocked();
+                }
+                if (adbOn) {
+                    ensureAdbReadyLocked();
+                }
+
+                // 3. Freeze vendor.usbgadget-hal and park UDC=none for atomic multi-function ConfigFS composition
+                freezeGadgetHal();
+                writeSilent(GADGET_DIR + "/UDC", "none");
+                sleepQuiet(350L);
+                clearConfigFunctionLinks();
+                deletePathSilent(OS_DESC_LINK);
+
+                // 4. Configure Storage & HID backends while unlinked
+                String storageFuncTarget = null;
+                if (hasStorage) {
+                    if (useGoEngine) {
+                        clearAllLuns();
+                        startFfsStorageEngine(specs);
+                        storageFuncTarget = FFS_STORAGE_FUNC_DIR;
+                    } else {
+                        stopFfsStorageEngine(true);
+                        int maxLun = 0;
+                        for (LunSpec sp : specs) if (sp.lun > maxLun) maxLun = sp.lun;
+                        for (int i = 0; i <= maxLun; i++) {
+                            File lunDir = new File(MSC_FUNC_DIR, "lun." + i);
+                            if (!lunDir.exists()) lunDir.mkdirs();
+                        }
+                        for (int i = MAX_LUNS - 1; i > maxLun; i--) {
+                            deleteDirSilent(new File(MSC_FUNC_DIR, "lun." + i));
+                        }
+                        writeSilent(MSC_FUNC_DIR + "/stall", "0");
+                        for (LunSpec sp : specs) {
+                            String ld = MSC_FUNC_DIR + "/lun." + sp.lun;
+                            writeSilent(ld + "/removable", "1");
+                            writeSilent(ld + "/nofua", "1");
+                            writeSilent(ld + "/cdrom", sp.cdrom ? "1" : "0");
+                            writeSilent(ld + "/ro", sp.ro ? "1" : "0");
+                            writeFileStrict(ld + "/file", sp.kernelPath);
+                        }
+                        storageFuncTarget = MSC_FUNC_DIR;
+                    }
+                } else {
+                    stopFfsStorageEngine(true);
+                    clearAllLuns();
+                }
+
+                if (hasHid) {
+                    if ("ptp".equals(hidMode) || "apple".equals(hidMode)) {
+                        mHid.ensureKbdFunctionConfigured();
+                        startFfsHidEngine(hidMode);
+                    } else {
+                        stopFfsHidEngine(true);
+                        mHid.ensureFunctionsConfigured();
+                    }
+                } else {
+                    stopFfsHidEngine(true);
+                }
+
+                // 5. Write USB descriptors, OS descriptors & deterministic PID per exact function combination
+                boolean pureApple = "apple".equals(hidMode);
+                boolean hasIad = "ncm".equals(netMode) || "rndis".equals(netMode);
+                boolean needOsDesc = hasIad || mtpOn;
+
+                if (pureApple) {
+                    writeSilent(OS_DESC_DIR + "/use", "0");
+                    writeSilent(GADGET_DIR + "/max_speed", "high-speed");
+                    writeSilent(GADGET_DIR + "/bcdUSB", "0x0200");
+                    writeSilent(GADGET_DIR + "/bcdDevice", "0x0804");
+                    writeSilent(GADGET_DIR + "/bDeviceClass", "0x00");
+                    writeSilent(GADGET_DIR + "/bDeviceSubClass", "0x00");
+                    writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
+                    writeSilent(GADGET_DIR + "/idVendor", "0x05AC");
+                    writeSilent(GADGET_DIR + "/idProduct", "0x0265");
+                    writeSilent(CONFIG_DIR + "/MaxPower", "200");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "Apple Inc.");
+                    writeSilent(GADGET_DIR + "/strings/0x409/product", "Magic Trackpad 2");
+                    writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "Magic Trackpad 2");
+                    writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", buildBotSerial());
+                    Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(FFS_HID_FUNC_DIR));
+                    Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_KBD_DIR));
+                } else {
+                    int comboMask = 0;
+                    List<String> nameParts = new ArrayList<>();
+                    if (hasStorage) {
+                        comboMask |= 0x01;
+                        String pm = specs.get(0).driveMode;
+                        nameParts.add("ventoy".equals(pm) ? "Ventoy"
+                                : ("dir_exfat".equals(pm) ? "exFAT"
+                                : ("dir_fat32".equals(pm) ? "FAT32"
+                                : ("fat32".equals(pm) ? "Boot"
+                                : ("dvd".equals(pm) ? "DVD" : "Disk")))));
+                    }
+                    if ("ncm".equals(netMode)) { comboMask |= 0x02; nameParts.add("NCM"); }
+                    if ("rndis".equals(netMode)) { comboMask |= 0x04; nameParts.add("RNDIS"); }
+                    if (adbOn) { comboMask |= 0x08; nameParts.add("ADB"); }
+                    if (mtpOn) { comboMask |= 0x10; nameParts.add("MTP"); }
+                    if ("mouse".equals(hidMode)) { comboMask |= 0x20; nameParts.add("HID"); }
+                    if ("ptp".equals(hidMode)) { comboMask |= 0x40; nameParts.add("PTP"); }
+
+                    String pidStr;
+                    if (comboMask == 0x01) pidStr = "0xa4a5";
+                    else if (comboMask == 0x20) pidStr = "0xa4ac";
+                    else if (comboMask == 0x40) pidStr = "0xa4ad";
+                    else if (comboMask == (0x01 | 0x20)) pidStr = "0xa4ac";
+                    else if (comboMask == (0x01 | 0x40)) pidStr = "0xa4ae";
+                    else pidStr = String.format(Locale.ROOT, "0xb0%02x", comboMask);
+
+                    boolean superSpeed = "ss".equals(normSpeed);
+                    writeSilent(GADGET_DIR + "/max_speed", superSpeed ? "super-speed-plus" : "high-speed");
+                    writeSilent(GADGET_DIR + "/bcdUSB", superSpeed ? "0x0210" : "0x0200");
+                    writeSilent(GADGET_DIR + "/bcdDevice", "0x0120");
+                    if (hasIad) {
+                        // Required by Windows/macOS/Linux for composite devices containing IAD (NCM / RNDIS)
+                        writeSilent(GADGET_DIR + "/bDeviceClass", "0xEF");
+                        writeSilent(GADGET_DIR + "/bDeviceSubClass", "0x02");
+                        writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x01");
+                    } else {
+                        writeSilent(GADGET_DIR + "/bDeviceClass", "0x00");
+                        writeSilent(GADGET_DIR + "/bDeviceSubClass", "0x00");
+                        writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
+                    }
+                    if (needOsDesc) {
+                        writeSilent(OS_DESC_DIR + "/use", "1");
+                        writeSilent(OS_DESC_DIR + "/b_vendor_code", "0x1");
+                        writeSilent(OS_DESC_DIR + "/qw_sign", "MSFT100");
+                        Files.createSymbolicLink(Paths.get(OS_DESC_LINK), Paths.get(CONFIG_DIR));
+                    } else {
+                        writeSilent(OS_DESC_DIR + "/use", "0");
+                    }
+
+                    writeSilent(GADGET_DIR + "/idVendor", "0x0525");
+                    writeSilent(GADGET_DIR + "/idProduct", pidStr);
+                    writeSilent(CONFIG_DIR + "/MaxPower", (superSpeed || hasNet) ? "500" : "200");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    String productStr = "GhostPort " + String.join("+", nameParts);
+                    writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
+                    writeSilent(GADGET_DIR + "/strings/0x409/product", productStr);
+                    writeSilent(CONFIG_DIR + "/strings/0x409/configuration", String.join("_", nameParts).toLowerCase(Locale.ROOT));
+                    writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", buildBotSerial());
+
+                    // Link functions in deterministic order: Storage (Interface 0!) -> Network -> MTP -> HID -> ADB
+                    int slot = 0;
+                    if (hasStorage && storageFuncTarget != null) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(storageFuncTarget));
+                    }
+                    if ("ncm".equals(netMode)) {
+                        ensureNcmFunctionReady();
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(NCM_FUNC_DIR));
+                    } else if ("rndis".equals(netMode)) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(RNDIS_FUNC_DIR));
+                    }
+                    if (mtpOn) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(MTP_FUNC_DIR));
+                    }
+                    if (hasHid) {
+                        if ("ptp".equals(hidMode)) {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(FFS_HID_FUNC_DIR));
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(HidController.HID_KBD_DIR));
+                        } else {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(HidController.HID_KBD_DIR));
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(HidController.HID_MOUSE_DIR));
+                        }
+                    }
+                    if (adbOn) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(ADB_FUNC_DIR));
+                    }
+                }
+
+                // 6. Bind UDC and commit live state
+                writeSilent(GADGET_DIR + "/UDC", ctrl);
+                if (hasHid) {
+                    waitForHidNodes(hidMode);
+                }
+                if (hasNet) {
+                    String iface = "ncm".equals(netMode) ? "ncm0" : "rndis0";
+                    if (Files.exists(Paths.get("/sys/class/net", iface)) && !isNetworkIfaceUp(iface)) {
+                        execQuiet("/system/bin/ip", "link", "set", iface, "up");
+                    }
+                }
+                if (!adbOn) {
+                    restoreAdbSettingIfStartedByUs();
+                }
+
+                boolean multiLayer = (hasStorage ? 1 : 0) + (hasNet ? 1 : 0) + (adbOn ? 1 : 0) + (mtpOn ? 1 : 0) + (hasHid ? 1 : 0) > 1;
+                mActiveLuns = specs;
+                mVirtualDriveActive = hasStorage;
+                mManagedByRpc = hasStorage && managedByRpc;
+                mMountStrategy = multiLayer ? "composite" : "pure";
+                mUsbSpeed = normSpeed;
+                mRequestedEngine = requestedEngine != null ? requestedEngine : "auto";
+                mActiveEngine = hasStorage ? (useGoEngine ? "ghostport_go" : "kernel_msc") : "none";
+                mHidActive = hasHid;
+                mHidMode = hidMode;
+                mHidComposite = hasHid && multiLayer;
+                mNetMode = netMode;
+                mAdbEnabled = adbOn;
+                mMtpEnabled = mtpOn;
+                mCompositeCustomActive = hasNet || adbOn || mtpOn || multiLayer;
+
+                log("Composite gadget active on UDC=" + readTrim(GADGET_DIR + "/UDC")
+                        + " [storage=" + specs.size() + ", net=" + netMode + ", adb=" + adbOn
+                        + ", mtp=" + mtpOn + ", hid=" + hidMode + ", speed=" + normSpeed
+                        + ", links=" + listConfigFunctionTargets() + "]");
+            } catch (Throwable t) {
+                log("applyCompositeGadgetLocked error: " + t);
+                stopFfsStorageEngine(true);
+                stopFfsHidEngine(true);
+                throw new RuntimeException(t.getMessage() != null ? t.getMessage() : "Composite mode failed: " + t, t);
+            } finally {
+                mTransitioning = false;
+                mSuppressPopupUntil = SystemClock.elapsedRealtime() + 3000L;
+            }
+        }
+    }
+
     private void unmountLunInternal(int targetLun) {
         synchronized (mUsbLock) {
             if (!mVirtualDriveActive && readKernelActiveLuns().isEmpty() && !isStorageFunctionLinked()) {
                 return;
             }
+            List<LunSpec> remaining = new ArrayList<>();
             if (targetLun >= 0 && mVirtualDriveActive) {
-                List<LunSpec> remaining = new ArrayList<>();
                 for (LunSpec sp : mActiveLuns) {
                     if (sp.lun != targetLun) remaining.add(sp);
                 }
-                if (!remaining.isEmpty()) {
-                    mountLunsInternal(remaining, mMountStrategy, mManagedByRpc, mRequestedEngine, mUsbSpeed, mHidActive);
-                    return;
-                }
+            }
+            boolean hasOtherLayers = !"none".equals(mNetMode) || mAdbEnabled || mMtpEnabled || mHidActive;
+            if (!remaining.isEmpty() || hasOtherLayers) {
+                applyCompositeGadgetLocked(remaining, mManagedByRpc, mRequestedEngine, mUsbSpeed,
+                        mHidActive ? mHidMode : "none", mNetMode, mAdbEnabled, mMtpEnabled);
+                return;
             }
             exitVirtualDrivesInternal();
         }
@@ -1768,8 +2250,31 @@ public final class UsbCtl {
                 setPropSafe("sys.usb.state", "mtp");
                 setPropSafe("vendor.usb.state", "mtp");
 
+                // Disable adbd BEFORE resuming HAL/stopping tethering so UsbDeviceManager never links a dead ffs.adb!
+                restoreAdbSettingIfStartedByUs();
+
                 resumeGadgetHal();
                 sleepQuiet(450L);
+
+                // Cleanly stop any TetheringManager session we started if not returning to that tether mode
+                long curFuncsNow = getCurrentFunctionsSafe();
+                boolean hadNcmTether = "ncm".equals(mNetMode) || (curFuncsNow & FUNC_NCM) != 0 || isNetworkIfaceUp("ncm0");
+                boolean hadRndisTether = "rndis".equals(mNetMode) || (curFuncsNow & FUNC_RNDIS) != 0 || isNetworkIfaceUp("rndis0");
+                if (hadNcmTether && !"ncm".equals(savedMode)) {
+                    TetheringManager tm = getTetheringManager();
+                    if (tm != null) {
+                        try { tm.stopTethering(TETHERING_NCM); } catch (Throwable ignored) {}
+                    }
+                }
+                if (hadRndisTether && !"rndis".equals(savedMode)) {
+                    TetheringManager tm = getTetheringManager();
+                    if (tm != null) {
+                        try { tm.stopTethering(TETHERING_USB); } catch (Throwable ignored) {}
+                    }
+                }
+                if ((hadNcmTether && !"ncm".equals(savedMode)) || (hadRndisTether && !"rndis".equals(savedMode))) {
+                    sleepQuiet(350L);
+                }
 
                 deletePathSilent(SAVED_MODE_PATH);
                 mVirtualDriveActive = false;
@@ -1781,6 +2286,10 @@ public final class UsbCtl {
                 mHidActive = false;
                 mHidMode = "none";
                 mHidComposite = false;
+                mNetMode = "none";
+                mAdbEnabled = false;
+                mMtpEnabled = false;
+                mCompositeCustomActive = false;
                 mActiveLuns = new ArrayList<>();
 
                 // If exiting composite mode where UsbDeviceManager stayed at non-zero functions,
@@ -1856,12 +2365,11 @@ public final class UsbCtl {
         synchronized (mUsbLock) {
             if (!enable) {
                 if (!mHidActive && !isHidLinked() && mFfsHidProc == null) return;
-                mHid.closeAllStreams();
-                if (mVirtualDriveActive && !mActiveLuns.isEmpty()) {
-                    mHidActive = false;
-                    mHidMode = "none";
-                    mHidComposite = false;
-                    mountLunsInternal(mActiveLuns, mMountStrategy, mManagedByRpc, mRequestedEngine, mUsbSpeed, false);
+                boolean hasOtherLayers = (mVirtualDriveActive && !mActiveLuns.isEmpty())
+                        || !"none".equals(mNetMode) || mAdbEnabled || mMtpEnabled;
+                if (hasOtherLayers) {
+                    applyCompositeGadgetLocked(mVirtualDriveActive ? mActiveLuns : Collections.emptyList(),
+                            mManagedByRpc, mRequestedEngine, mUsbSpeed, "none", mNetMode, mAdbEnabled, mMtpEnabled);
                     return;
                 }
                 exitVirtualDrivesInternal();
@@ -1869,191 +2377,25 @@ public final class UsbCtl {
             }
 
             String mode = normalizeHidMode(rawMode);
-            // Apple Magic Trackpad 2 (05AC:0265) MUST be standalone with clean Apple identity
-            boolean effComposite = "apple".equals(mode) ? false : composite;
-
-            // Idempotent fast-path: already active in the exact requested mode & healthy on UDC
-            boolean needsFfsHid = "ptp".equals(mode) || "apple".equals(mode);
-            if (!mVirtualDriveActive && mHidActive && mode.equals(mHidMode) && (mHidComposite == effComposite)
-                    && isHidLinked() && !readTrim(GADGET_DIR + "/UDC").isEmpty()
-                    && (!needsFfsHid || (mFfsHidProc != null && mFfsHidProc.isAlive()))) {
+            if ("none".equals(mode)) {
+                setHidEnabledInternal(false, "none", false);
+                return;
+            }
+            if ("apple".equals(mode)) {
+                // Apple Magic Trackpad 2 (05AC:0265) strictly standalone
+                applyCompositeGadgetLocked(Collections.emptyList(), false, "auto", "hs", "apple", "none", false, false);
                 return;
             }
 
-            // If switching between standalone <-> composite HID without virtual drives, restore cleanly first
-            if (!mVirtualDriveActive && mHidActive && (mHidComposite != effComposite)) {
-                exitVirtualDrivesInternal();
-            }
-
-            // If virtual drives are currently active:
-            if (mVirtualDriveActive && !mActiveLuns.isEmpty()) {
-                if ("apple".equals(mode)) {
-                    // Cleanly unmount virtual drives first because Apple VID/PID requires clean Magic Trackpad 2 identity
-                    if ("composite".equals(mMountStrategy)) {
-                        log("Apple Magic Trackpad 2 requested while composite virtual drives active; exiting drives first");
-                        exitVirtualDrivesInternal();
-                    }
-                    // For pure virtual drives, we will tear down storage in-place under UDC=none below while preserving SAVED_MODE_PATH
-                } else {
-                    // "mouse" and "ptp" can stack cleanly onto active virtual drives!
-                    String prevHidMode = mHidMode;
-                    boolean prevHidActive = mHidActive;
-                    boolean prevHidComposite = mHidComposite;
-                    try {
-                        mHidActive = true;
-                        mHidMode = mode;
-                        mHidComposite = "composite".equals(mMountStrategy);
-                        mountLunsInternal(mActiveLuns, mMountStrategy, mManagedByRpc, mRequestedEngine, mUsbSpeed, true);
-                        waitForHidNodes(mode);
-                        return;
-                    } catch (Throwable t) {
-                        mHidActive = prevHidActive;
-                        mHidMode = prevHidMode;
-                        mHidComposite = prevHidComposite;
-                        throw t;
-                    }
-                }
-            }
-
-            mTransitioning = true;
-            mSuppressPopupUntil = SystemClock.elapsedRealtime() + 8000L;
-            try {
-                String ctrl = getUsbController();
-                mHid.closeAllStreams();
-                if ("mouse".equals(mode)) {
-                    mHid.ensureFunctionsConfigured();
-                } else {
-                    mHid.ensureKbdFunctionConfigured();
-                }
-
-                boolean alreadyOwnedGadget = mHidActive || mVirtualDriveActive;
-                if (!alreadyOwnedGadget) {
-                    String prevMode = detectCurrentAndroidMode();
-                    writeFileText(SAVED_MODE_PATH, prevMode);
-                    saveOriginalSerialIfNeeded();
-                    log("Enabling USB HID [mode=" + mode + ", composite=" + effComposite + "]; saved mode=" + prevMode);
-                    if (!effComposite) {
-                        parkAndroidUsbAtZero(prevMode);
-                    }
-                    freezeGadgetHal();
-                } else {
-                    log("Switching USB HID [mode=" + mode + ", composite=" + effComposite
-                            + ", fromVirtualDrive=" + mVirtualDriveActive + ", prevHidMode=" + mHidMode + "]");
-                    freezeGadgetHal();
-                }
-
-                // 1. Stop any running FunctionFS engines BEFORE writing UDC=none so kernel
-                //    functionfs_unbind() never deadlocks waiting for open ep1/ep2 file descriptors.
-                stopFfsHidEngine(false);
-                if (mVirtualDriveActive || isStorageFunctionLinked() || !readKernelActiveLuns().isEmpty()) {
-                    stopFfsStorageEngine(false);
-                }
-                writeSilent(GADGET_DIR + "/UDC", "none");
-                sleepQuiet(350L);
-
-                if (!effComposite) {
-                    writeSilent(OS_DESC_DIR + "/use", "0");
-                    deletePathSilent(OS_DESC_LINK);
-                    clearConfigFunctionLinks();
-                } else {
-                    removeHidLinksOnly();
-                }
-
-                // If transitioning from pure virtual drive -> Apple mode, tear down storage cleanly now
-                if (mVirtualDriveActive || isStorageFunctionLinked() || !readKernelActiveLuns().isEmpty()) {
-                    stopFfsStorageEngine(true);
-                    clearAllLuns();
-                    for (int i = MAX_LUNS - 1; i >= 1; i--) {
-                        deleteDirSilent(new File(MSC_FUNC_DIR, "lun." + i));
-                    }
-                    mVirtualDriveActive = false;
-                    mManagedByRpc = false;
-                    mMountStrategy = "pure";
-                    mUsbSpeed = "hs";
-                    mRequestedEngine = "auto";
-                    mActiveEngine = "none";
-                    mActiveLuns = new ArrayList<>();
-                }
-
-                // 2. Start/stop Go FunctionFS HID engine cleanly while UDC=none and ffs.gphid is unlinked
-                if ("ptp".equals(mode) || "apple".equals(mode)) {
-                    startFfsHidEngine(mode);
-                } else {
-                    stopFfsHidEngine(true);
-                }
-
-                // 3. Configure descriptors & link ConfigFS functions
-                if (!effComposite) {
-                    writeSilent(GADGET_DIR + "/max_speed", "high-speed");
-                    writeSilent(GADGET_DIR + "/bcdUSB", "0x0200");
-                    writeSilent(GADGET_DIR + "/bDeviceClass", "0x00");
-                    writeSilent(GADGET_DIR + "/bDeviceSubClass", "0x00");
-                    writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
-                    writeSilent(CONFIG_DIR + "/MaxPower", "200");
-                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
-                    writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", buildBotSerial());
-
-                    if ("apple".equals(mode)) {
-                        writeSilent(GADGET_DIR + "/idVendor", "0x05AC");
-                        writeSilent(GADGET_DIR + "/idProduct", "0x0265");
-                        writeSilent(GADGET_DIR + "/bcdDevice", "0x0804");
-                        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "Apple Inc.");
-                        writeSilent(GADGET_DIR + "/strings/0x409/product", "Magic Trackpad 2");
-                        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "Magic Trackpad 2");
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(FFS_HID_FUNC_DIR));
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_KBD_DIR));
-                    } else if ("ptp".equals(mode)) {
-                        writeSilent(GADGET_DIR + "/idVendor", "0x0525");
-                        writeSilent(GADGET_DIR + "/idProduct", "0xa4ad");
-                        writeSilent(GADGET_DIR + "/bcdDevice", "0x0100");
-                        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
-                        writeSilent(GADGET_DIR + "/strings/0x409/product", "GhostPort Precision");
-                        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "ptp");
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(FFS_HID_FUNC_DIR));
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_KBD_DIR));
-                    } else {
-                        writeSilent(GADGET_DIR + "/idVendor", "0x0525");
-                        writeSilent(GADGET_DIR + "/idProduct", "0xa4ac");
-                        writeSilent(GADGET_DIR + "/bcdDevice", "0x0100");
-                        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
-                        writeSilent(GADGET_DIR + "/strings/0x409/product", "GhostPort Input");
-                        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "hid");
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(HidController.HID_KBD_DIR));
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_MOUSE_DIR));
-                    }
-                } else {
-                    if ("ptp".equals(mode)) {
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(FFS_HID_FUNC_DIR));
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_KBD_DIR));
-                    } else {
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_KBD_DIR));
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_MOUSE_DIR));
-                    }
-                }
-
-                writeSilent(GADGET_DIR + "/UDC", ctrl);
-                mHidActive = true;
-                mHidMode = mode;
-                mHidComposite = effComposite;
-                waitForHidNodes(mode);
-                log("USB HID active on UDC=" + readTrim(GADGET_DIR + "/UDC")
-                        + " mode=" + mode
-                        + " kbd=" + mHid.getKbdDevPath()
-                        + ("mouse".equals(mode) ? (" mouse=" + mHid.getMouseDevPath()) : (" streamPort=" + HID_TOUCH_STREAM_PORT)));
-            } catch (Throwable t) {
-                log("setHidEnabledInternal error: " + t);
-                stopFfsHidEngine(true);
-                mHidActive = false;
-                mHidMode = "none";
-                mHidComposite = false;
-                if (!mVirtualDriveActive && readTrim(GADGET_DIR + "/UDC").isEmpty()) {
-                    resumeGadgetHal();
-                }
-                throw new RuntimeException("HID enable failed: " + t.getMessage(), t);
-            } finally {
-                mTransitioning = false;
-                mSuppressPopupUntil = SystemClock.elapsedRealtime() + 3000L;
-            }
+            // Preserve any active Storage / NCM / RNDIS / ADB / MTP layers cleanly when stacking PTP or Mouse!
+            String curNet = getEffectiveNetModeLocked();
+            boolean keepOthers = composite || mVirtualDriveActive || mCompositeCustomActive
+                    || !"none".equals(curNet) || mAdbEnabled || mMtpEnabled;
+            List<LunSpec> luns = (keepOthers && mVirtualDriveActive) ? mActiveLuns : Collections.emptyList();
+            String net = keepOthers ? curNet : "none";
+            boolean adb = keepOthers && (mAdbEnabled || isAdbLinkedInConfig());
+            boolean mtp = keepOthers && mMtpEnabled;
+            applyCompositeGadgetLocked(luns, mManagedByRpc, mRequestedEngine, mUsbSpeed, mode, net, adb, mtp);
         }
     }
 
@@ -2138,7 +2480,8 @@ public final class UsbCtl {
 
     private void switchAndroidModeDirect(String target) {
         synchronized (mUsbLock) {
-            if (mVirtualDriveActive || mHidActive || !readKernelActiveLuns().isEmpty() || isStorageFunctionLinked() || isHidLinked()) {
+            if (mVirtualDriveActive || mHidActive || mCompositeCustomActive
+                    || !readKernelActiveLuns().isEmpty() || isStorageFunctionLinked() || isHidLinked()) {
                 writeFileText(SAVED_MODE_PATH, target);
                 exitVirtualDrivesInternal();
                 return;
@@ -2202,6 +2545,11 @@ public final class UsbCtl {
             if (curIf.isEmpty() || !curIf.startsWith("ncm")) {
                 writeSilent(NCM_FUNC_DIR + "/ifname", "ncm%d");
             }
+            // Advertise Windows inbox UsbNcm driver automatically in both standalone and composite mode!
+            File osComp = new File(NCM_FUNC_DIR + "/os_desc/interface.ncm/compatible_id");
+            if (osComp.exists()) {
+                writeSilent(osComp.getAbsolutePath(), "WINNCM");
+            }
         } catch (Throwable t) {
             log("ensureNcmFunctionReady note: " + t);
         }
@@ -2256,9 +2604,16 @@ public final class UsbCtl {
                 applyAndroidFunctionsWithFallback(FUNC_MIDI);
                 break;
             case "charging":
+                if (getCurrentFunctionsSafe() != FUNC_NONE) {
+                    setCurrentFunctionsSafe(FUNC_NONE);
+                    sleepQuiet(500L);
+                }
                 long halChargingFunc = isAdbReady() ? FUNC_ADB : FUNC_MTP;
-                prepareConfigFsForHalIfUdcEmpty();
-                callHalSetFunctions(halChargingFunc);
+                String wantToken = (halChargingFunc == FUNC_ADB) ? "ffs.adb" : "ffs.mtp";
+                if (readTrim(GADGET_DIR + "/UDC").isEmpty() || !listConfigFunctionTargets().toString().contains(wantToken)) {
+                    prepareConfigFsForHalIfUdcEmpty();
+                    callHalSetFunctions(halChargingFunc);
+                }
                 break;
             case "mtp":
             default:
@@ -2348,7 +2703,7 @@ public final class UsbCtl {
      */
     private String recoverBrokenAndroidGadgetIfNeeded(String reason) {
         synchronized (mUsbLock) {
-            if (mVirtualDriveActive || mHidActive || mTransitioning) return "Virtual drive/HID active; skip heal";
+            if (mVirtualDriveActive || mHidActive || mCompositeCustomActive || mTransitioning) return "Virtual drive/HID/composite active; skip heal";
             if (!readKernelActiveLuns().isEmpty()) return "LUN file active; skip heal";
 
             String udc = readTrim(GADGET_DIR + "/UDC");
@@ -3450,8 +3805,30 @@ public final class UsbCtl {
     }
 
     private static boolean isAdbReady() {
-        return "running".equals(SystemProperties.get("init.svc.adbd", ""))
-                && new File("/dev/usb-ffs/adb/ep1").exists();
+        boolean procAlive = "running".equals(SystemProperties.get("init.svc.adbd", ""))
+                || !findPidsByName("adbd").isEmpty();
+        return procAlive && new File("/dev/usb-ffs/adb/ep1").exists();
+    }
+
+    private static boolean isMtpLinkedInConfig() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ffs.mtp")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isNcmLinkedInConfig() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ncm")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isRndisLinkedInConfig() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("rndis")) return true;
+        }
+        return false;
     }
 
     private static boolean isMassStorageLinked() {
@@ -3671,19 +4048,39 @@ public final class UsbCtl {
         boolean mscLinked = isStorageFunctionLinked();
         boolean ffsStorageLinked = isFfsStorageLinked();
         boolean hidLinked = isHidLinked();
+        boolean adbLinked = isAdbLinkedInConfig();
+        boolean mtpLinked = isMtpLinkedInConfig();
+        boolean ncmLinked = isNcmLinkedInConfig();
+        boolean rndisLinked = isRndisLinkedInConfig();
+        String effNetMode = !"none".equals(mNetMode) ? mNetMode
+                : (ncmLinked ? "ncm" : (rndisLinked ? "rndis" : "none"));
         String effectiveHidMode = mHidActive ? mHidMode : "none";
         int hidStreamPort = (mHidActive && ("ptp".equals(mHidMode) || "apple".equals(mHidMode)))
                 ? HID_TOUCH_STREAM_PORT : HID_STREAM_PORT;
-        String modeName;
+
+        List<String> activeFuncs = new ArrayList<>();
         if (mscLinked && !activeLuns.isEmpty()) {
-            String base = "composite".equals(mMountStrategy) ? "composite_msc" : "bootable_msc";
-            modeName = hidLinked ? (base + "+hid") : base;
+            activeFuncs.add(activeLuns.get(0).driveMode);
+        }
+        if ("ncm".equals(effNetMode)) activeFuncs.add("ncm");
+        else if ("rndis".equals(effNetMode)) activeFuncs.add("rndis");
+        if (mtpLinked && (mMtpEnabled || ((funcs & FUNC_MTP) != 0))) activeFuncs.add("mtp");
+        if (hidLinked) activeFuncs.add(effectiveHidMode);
+        if (adbLinked) activeFuncs.add("adb");
+
+        String modeName;
+        if (activeFuncs.size() > 1) {
+            modeName = String.join("+", activeFuncs);
+        } else if (mscLinked && !activeLuns.isEmpty()) {
+            modeName = "composite".equals(mMountStrategy) ? "composite_msc" : "bootable_msc";
         } else if (hidLinked) {
             modeName = mHidComposite ? "composite_hid" : "hid";
-        } else if ((funcs & FUNC_RNDIS) != 0) {
-            modeName = "rndis";
-        } else if ((funcs & FUNC_NCM) != 0) {
+        } else if ("ncm".equals(effNetMode) || (funcs & FUNC_NCM) != 0) {
             modeName = "ncm";
+        } else if ("rndis".equals(effNetMode) || (funcs & FUNC_RNDIS) != 0) {
+            modeName = "rndis";
+        } else if (adbLinked) {
+            modeName = "adb";
         } else if ((funcs & FUNC_MTP) != 0) {
             modeName = "mtp";
         } else if ((funcs & FUNC_PTP) != 0) {
@@ -3735,6 +4132,11 @@ public final class UsbCtl {
         m.put("hid_stream_port", hidStreamPort);
         m.put("hid_kbd_dev", hidLinked ? mHid.getKbdDevPath() : "");
         m.put("hid_mouse_dev", (hidLinked && "mouse".equals(effectiveHidMode)) ? mHid.getMouseDevPath() : "");
+        m.put("net_mode", effNetMode);
+        m.put("adb_active", adbLinked);
+        m.put("mtp_active", mtpLinked && (mMtpEnabled || ((funcs & FUNC_MTP) != 0)));
+        m.put("composite_custom", mCompositeCustomActive);
+        m.put("active_functions", activeFuncs);
         m.put("rndis_exists", Files.exists(Paths.get("/sys/class/net/rndis0")));
         m.put("rndis_up", isNetworkIfaceUp("rndis0"));
         m.put("rndis_ip", getIfaceIpv4("rndis0"));
@@ -3803,6 +4205,10 @@ public final class UsbCtl {
                 ? (" port=" + JsonUtil.numInt(m, "hid_stream_port", HID_STREAM_PORT)
                 + " kbd=" + JsonUtil.str(m, "hid_kbd_dev", "?")
                 + ("mouse".equals(hidModeStr) ? (" mouse=" + JsonUtil.str(m, "hid_mouse_dev", "?")) : "")) : ""));
+        System.out.println("Composite Matrix : net=" + JsonUtil.str(m, "net_mode", "none")
+                + " adb=" + JsonUtil.bool(m, "adb_active", false)
+                + " mtp=" + JsonUtil.bool(m, "mtp_active", false)
+                + " funcs=" + m.get("active_functions"));
         System.out.println("Charging         : " + (JsonUtil.bool(m, "charge_suspended", false) ? "SUSPENDED" : "ENABLED")
                 + " (battery=" + JsonUtil.str(m, "battery_status", "") + " " + JsonUtil.str(m, "battery_pct", "") + "%)");
         System.out.println("ADB Ready        : " + JsonUtil.bool(m, "adb_ready", false)
@@ -3904,10 +4310,14 @@ public final class UsbCtl {
                 String usbSpeed = "hs";
                 String engine = "auto";
                 boolean append = false;
+                String netMode = null;
+                Boolean adbFlag = null;
+                Boolean mtpFlag = null;
+                String hidFlag = null;
                 for (int i = 2; i < args.length; i++) {
                     String a = args[i];
                     if ("--lun".equals(a) && i + 1 < args.length) lun = Integer.parseInt(args[++i]);
-                    else if ("--ventoy".equals(a)) { driveMode = "ventoy"; roOverride = true; }
+                    else if ("--ventoy".equals(a)) { driveMode = "ventoy"; }
                     else if ("--exfat".equals(a) || "--dir-exfat".equals(a)) { driveMode = "dir_exfat"; }
                     else if ("--dir-fat32".equals(a)) { driveMode = "dir_fat32"; }
                     else if ("--fat32".equals(a) || "--vfat".equals(a)) {
@@ -3925,6 +4335,12 @@ public final class UsbCtl {
                     else if ("--pure".equals(a)) { strategy = "pure"; }
                     else if ("--append".equals(a)) { append = true; }
                     else if ("--replace".equals(a)) { append = false; }
+                    else if ("--ncm".equals(a)) { netMode = "ncm"; strategy = "composite"; }
+                    else if ("--rndis".equals(a)) { netMode = "rndis"; strategy = "composite"; }
+                    else if ("--adb".equals(a)) { adbFlag = true; strategy = "composite"; }
+                    else if ("--mtp".equals(a)) { mtpFlag = true; strategy = "composite"; }
+                    else if ("--ptp".equals(a)) { hidFlag = "ptp"; strategy = "composite"; }
+                    else if ("--mouse".equals(a)) { hidFlag = "mouse"; strategy = "composite"; }
                 }
                 Map<String, Object> req = new LinkedHashMap<>();
                 req.put("path", path);
@@ -3935,6 +4351,10 @@ public final class UsbCtl {
                 req.put("usb_speed", usbSpeed);
                 req.put("engine", engine);
                 req.put("append", append);
+                if (netMode != null) req.put("net", netMode);
+                if (adbFlag != null) req.put("adb", adbFlag);
+                if (mtpFlag != null) req.put("mtp", mtpFlag);
+                if (hidFlag != null) req.put("hid_mode", hidFlag);
                 reply = JsonUtil.request("POST", base + "/api/mount", token, JsonUtil.stringify(req), 25000);
                 break;
             }
@@ -3949,21 +4369,64 @@ public final class UsbCtl {
                     String dirPath = args[2];
                     String usbSpeed = "hs";
                     String strategy = "pure";
+                    boolean ro = true;
+                    String netMode = null;
+                    Boolean adbFlag = null;
+                    String hidFlag = null;
                     for (int i = 3; i < args.length; i++) {
-                        if ("--usb3".equals(args[i]) || "--ss".equals(args[i])) usbSpeed = "ss";
-                        else if ("--composite".equals(args[i])) strategy = "composite";
+                        String a = args[i];
+                        if ("--usb3".equals(a) || "--ss".equals(a)) usbSpeed = "ss";
+                        else if ("--composite".equals(a)) strategy = "composite";
+                        else if ("--rw".equals(a)) ro = false;
+                        else if ("--ro".equals(a)) ro = true;
+                        else if ("--ncm".equals(a)) { netMode = "ncm"; strategy = "composite"; }
+                        else if ("--rndis".equals(a)) { netMode = "rndis"; strategy = "composite"; }
+                        else if ("--adb".equals(a)) { adbFlag = true; strategy = "composite"; }
+                        else if ("--ptp".equals(a)) { hidFlag = "ptp"; strategy = "composite"; }
+                        else if ("--mouse".equals(a)) { hidFlag = "mouse"; strategy = "composite"; }
                     }
                     Map<String, Object> req = new LinkedHashMap<>();
                     req.put("path", dirPath);
                     req.put("lun", 0);
                     req.put("drive_mode", "ventoy");
-                    req.put("ro", true);
+                    req.put("ro", ro);
                     req.put("strategy", strategy);
                     req.put("usb_speed", usbSpeed);
+                    if (netMode != null) req.put("net", netMode);
+                    if (adbFlag != null) req.put("adb", adbFlag);
+                    if (hidFlag != null) req.put("hid_mode", hidFlag);
                     reply = JsonUtil.request("POST", base + "/api/mount", token, JsonUtil.stringify(req), 25000);
                 } else {
                     reply = JsonUtil.request("GET", base + "/api/status", token, null, 8000);
                 }
+                break;
+            }
+            case "composite": {
+                Map<String, Object> req = new LinkedHashMap<>();
+                for (int i = 1; i < args.length; i++) {
+                    String a = args[i].trim().toLowerCase(Locale.ROOT);
+                    if ("--ncm".equals(a)) req.put("net", "ncm");
+                    else if ("--rndis".equals(a)) req.put("net", "rndis");
+                    else if ("--no-net".equals(a)) req.put("net", "none");
+                    else if ("--adb".equals(a)) req.put("adb", true);
+                    else if ("--no-adb".equals(a)) req.put("adb", false);
+                    else if ("--mtp".equals(a)) req.put("mtp", true);
+                    else if ("--no-mtp".equals(a)) req.put("mtp", false);
+                    else if ("--ptp".equals(a)) req.put("hid_mode", "ptp");
+                    else if ("--mouse".equals(a)) req.put("hid_mode", "mouse");
+                    else if ("--no-hid".equals(a)) req.put("hid_mode", "none");
+                    else if ("--no-storage".equals(a)) req.put("storage", false);
+                    else if ("--usb3".equals(a) || "--ss".equals(a)) req.put("usb_speed", "ss");
+                    else if ("--usb2".equals(a) || "--hs".equals(a)) req.put("usb_speed", "hs");
+                }
+                reply = JsonUtil.request("POST", base + "/api/composite", token, JsonUtil.stringify(req), 20000);
+                break;
+            }
+            case "adb": {
+                boolean enable = args.length < 2 || (!"off".equalsIgnoreCase(args[1]) && !"0".equals(args[1]) && !"disable".equalsIgnoreCase(args[1]));
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("adb", enable);
+                reply = JsonUtil.request("POST", base + "/api/composite", token, JsonUtil.stringify(req), 15000);
                 break;
             }
             case "dirs": {
@@ -4171,9 +4634,11 @@ public final class UsbCtl {
         System.out.println("GhostPort v" + VERSION + " — Unified USB, Virtual Drive & Precision Input Controller");
         System.out.println("Usage:");
         System.out.println("  ghostport [status [--json]|charging|mtp|ptp|rndis|ncm|popup|heal]");
-        System.out.println("  ghostport mount <img_or_iso> [--lun 0..7] [--fat32|--dvd|--hdd] [--ro|--rw] [--usb2|--usb3] [--pure|--composite] [--append|--kernel]");
-        System.out.println("  ghostport mount-dir <folder> [--exfat|--fat32|--ventoy] [--rw|--ro] [--lun 0..7] [--usb2|--usb3] [--pure|--composite] [--append]");
-        System.out.println("  ghostport ventoy [status|install [auto|<archive>]|mount <iso_folder> [--usb3] [--composite]]");
+        System.out.println("  ghostport mount <img_or_iso> [--lun 0..7] [--fat32|--dvd|--hdd] [--ro|--rw] [--ncm|--rndis] [--adb] [--ptp|--mouse] [--usb2|--usb3] [--pure|--composite] [--append|--kernel]");
+        System.out.println("  ghostport mount-dir <folder> [--exfat|--fat32|--ventoy] [--rw|--ro] [--ncm|--rndis] [--adb] [--ptp|--mouse] [--lun 0..7] [--usb2|--usb3] [--pure|--composite] [--append]");
+        System.out.println("  ghostport ventoy [status|install [auto|<archive>]|mount <iso_folder> [--rw|--ro] [--ncm|--rndis] [--adb] [--ptp|--mouse] [--usb3]]");
+        System.out.println("  ghostport composite [--ncm|--rndis|--no-net] [--adb|--no-adb] [--mtp|--no-mtp] [--ptp|--mouse|--no-hid] [--no-storage] [--usb2|--usb3]");
+        System.out.println("  ghostport adb [on|off]");
         System.out.println("  ghostport unmount [lun|all]   (alias: eject)");
         System.out.println("  ghostport dirs [list|add <path>|rm <path>|default <path>|reset]");
         System.out.println("  ghostport mkimg <name_or_path> <size_mb> [fat32|fat16|exfat|ext4|raw] [label]");

@@ -91,7 +91,11 @@ func openLunSpec(spec, ventoyDir string) (*lunUnit, error) {
 			backend, err = NewVirtualExFATDirBackend(imgPath)
 		}
 	case "ventoy", "vventoy":
-		backend, err = NewVirtualVentoyBackend(imgPath, ventoyDir)
+		if rwMode == "rw" {
+			backend, err = NewWritableVirtualVentoyBackend(imgPath, ventoyDir)
+		} else {
+			backend, err = NewVirtualVentoyBackend(imgPath, ventoyDir)
+		}
 	default:
 		return nil, fmt.Errorf("invalid lun mode %q (expected dvd|disk|fat32|dir_fat32|dir_exfat|ventoy)", mode)
 	}
@@ -459,7 +463,7 @@ func main() {
 	}
 	defer syscall.Close(epOutFd)
 
-	log.Printf("GhostPort v1.1.0 Go Storage Engine ready (maxLun=%d, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
+	log.Printf("GhostPort v1.2.0 Go Storage Engine ready (maxLun=%d, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
 	if *readyFile != "" {
 		_ = os.WriteFile(*readyFile, []byte("READY\n"), 0600)
 	}

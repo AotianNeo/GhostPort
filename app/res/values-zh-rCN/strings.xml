@@ -202,4 +202,10 @@
     <string name="action_mount_folder">立即映射挂载</string>
     <string name="folder_rw_title">允许电脑写入（实时同步至文件夹）</string>
     <string name="folder_rw_desc">电脑端新建、修改、重命名与删除将原子落盘回该手机文件夹</string>
+    <string name="ventoy_rw_title">允许电脑写入（直接拷入/编辑 ISO）</string>
+    <string name="ventoy_rw_desc">分区 1 写入实时同步回 ISO 目录，Ventoy 引导与 EFI 分区保持只读保护</string>
+    <string name="combo_with_label">多模式组合（可同时开启）</string>
+    <string name="sys_mode_adb">ADB 调试</string>
+    <string name="sys_combo_desc">可与虚拟 Ventoy / 虚拟 U 盘自由叠加开启 NCM、RNDIS、ADB 与 MTP（点「仅充电」一键复位）</string>
+    <string name="status_adb">ADB 调试</string>
 </resources>

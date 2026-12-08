@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
  * cgroup-escape supervisor, syncs Termux CLI wrappers, and waits for v1.0.0 RPC readiness.
  */
 public final class DaemonBootstrapper {
-    public static final String EXPECTED_VERSION = "1.1.0";
+    public static final String EXPECTED_VERSION = "1.2.0";
     private static final Object LOCK = new Object();
 
     private static final String[] SU_CANDIDATES = new String[]{

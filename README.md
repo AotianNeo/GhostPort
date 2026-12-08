@@ -53,7 +53,8 @@
 
 ## Features
 
-- **Virtual Ventoy** — Point to your ISO folder once and pick which OS to boot right on the PC screen. Zero ISO copying, full UEFI and Legacy BIOS support, and files over 4 GB work natively.
+- **Virtual Ventoy (Read-Only or Writable)** — Point to your ISO folder once and pick which OS to boot right on the PC screen. Zero ISO copying, full UEFI and Legacy BIOS support, files over 4 GB, and optional **Read-Write** mode to drop ISOs or edit `ventoy.json` straight from PC/Mac.
+- **Multi-Mode USB Composite Matrix** — Stack multiple USB roles simultaneously over one cable, such as **Ventoy + NCM + ADB**, **exFAT RW + ADB + Trackpad**, or **RNDIS + MTP**. Toggle NCM, RNDIS, ADB, MTP, and Windows Precision Touchpad independently without ejecting your active virtual drive.
 - **Map Any Folder as a Virtual USB Drive** — Expose any Android folder on the fly as a read-write or read-only **exFAT** (>4 GB files) or **FAT32** USB drive recognized natively by Windows, macOS Finder, Linux, BIOS, and UEFI. Writes from PC sync straight back into the folder.
 - **Zero-Copy ISO & Disk Mounting** — Boot raw Windows, Linux, and WinPE ISOs directly as Virtual FAT32, DVD-ROM, or Raw Disk (up to 8 LUNs), or create blank formatted images directly on the phone.
 - **1000 Hz Windows & Mac Trackpad + Full Keyboard** — Emulates a native **Windows Precision Touchpad**, **Apple Magic Trackpad 2** (macOS multi-touch & momentum scroll), or universal BIOS mouse alongside a complete **F1–F12** keyboard with sticky modifiers.
@@ -76,9 +77,13 @@ GhostPort includes a Termux CLI (`ghostport`):
 # Check live status
 ghostport status
 
-# Install official Ventoy core once and boot your ISO folder
+# Install official Ventoy core once and boot your ISO folder (optional --rw / --ncm / --adb)
 ghostport ventoy install auto
-ghostport ventoy mount /sdcard/GhostPort
+ghostport ventoy mount /sdcard/GhostPort --rw --ncm
+
+# Stack or toggle NCM, RNDIS, ADB, MTP, and HID dynamically on top of any active mode
+ghostport composite --ncm --adb --ptp
+ghostport adb on | off
 
 # Map any folder as a writable (or read-only) virtual exFAT / FAT32 USB drive
 ghostport mount-dir /sdcard/Download --exfat --rw

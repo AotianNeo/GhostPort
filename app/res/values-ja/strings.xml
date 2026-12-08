@@ -202,4 +202,10 @@
     <string name="action_mount_folder">フォルダをマウント</string>
     <string name="folder_rw_title">書き込みを許可（フォルダへ同期）</string>
     <string name="folder_rw_desc">PC からの作成・編集・名前変更・削除を端末フォルダへ自動反映</string>
+    <string name="ventoy_rw_title">書き込みを許可（ISO 追加・編集）</string>
+    <string name="ventoy_rw_desc">パーティション 1 を ISO フォルダへ同期（ブート領域と EFI は保護）</string>
+    <string name="combo_with_label">マルチモード組み合わせ</string>
+    <string name="sys_mode_adb">ADB デバッグ</string>
+    <string name="sys_combo_desc">仮想 Ventoy / 仮想ドライブと NCM・RNDIS・ADB・MTP を同時利用（「充電のみ」で解除）</string>
+    <string name="status_adb">ADB デバッグ</string>
 </resources>

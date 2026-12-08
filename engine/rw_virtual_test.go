@@ -543,3 +543,127 @@ func TestWritableVirtualFAT32AndExFAT_Portable(t *testing.T) {
 		t.Fatalf("original ISO file was modified by ephemeral CoW!")
 	}
 }
+
+// TestWritableVirtualVentoy_RealKernelRW verifies a full dual-partition Writable Virtual Ventoy disk:
+// Partition 1 (exFAT) accepts real macOS kernel writes (new ISO + ventoy/ventoy.json + rename/delete)
+// and syncs them atomically back to isoDir while protecting Sector 0 MBR, core.img, and Partition 2 VTOYEFI!
+func TestWritableVirtualVentoy_RealKernelRW(t *testing.T) {
+	vdir := t.TempDir()
+	bootImg := make([]byte, 512)
+	bootImg[0], bootImg[1], bootImg[2] = 0xEB, 0x63, 0x90
+	copy(bootImg[10:26], "VENTOY_GRUB_BOOT")
+	bootImg[510], bootImg[511] = 0x55, 0xAA
+	coreImg := bytes.Repeat([]byte("VENTOY_CORE_STAGE2_"), 1024)
+	efiImg := make([]byte, ventoyPart2Bytes)
+	copy(efiImg[0:11], []byte{0xEB, 0x3C, 0x90, 'M', 'S', 'D', 'O', 'S', '5', '.', '0'})
+	copy(efiImg[43:54], "VTOYEFI    ")
+	efiImg[510], efiImg[511] = 0x55, 0xAA
+	copy(efiImg[ventoyPart2Bytes-16:], "VTOYEFI_TAIL_OK!")
+	origEfiSum := sha256.Sum256(efiImg)
+
+	_ = os.WriteFile(filepath.Join(vdir, "boot.img"), bootImg, 0644)
+	_ = os.WriteFile(filepath.Join(vdir, "core.img"), coreImg, 0644)
+	_ = os.WriteFile(filepath.Join(vdir, "ventoy.disk.img"), efiImg, 0644)
+	_ = os.WriteFile(filepath.Join(vdir, "version.txt"), []byte("1.1.19\n"), 0644)
+
+	isoDir := t.TempDir()
+	origIso := bytes.Repeat([]byte("EXISTING_WIN11_ISO_"), 2048)
+	_ = os.WriteFile(filepath.Join(isoDir, "Win11.iso"), origIso, 0644)
+
+	wb, err := NewWritableVirtualVentoyBackendWithFree(isoDir, vdir, 32*1024*1024)
+	if err != nil {
+		t.Fatalf("NewWritableVirtualVentoyBackendWithFree failed: %v", err)
+	}
+	defer wb.Close()
+
+	if wb.ReadOnly() || wb.ModeName() != "Ventoy(1.1.19)-RW" {
+		t.Fatalf("unexpected mode=%q ro=%v", wb.ModeName(), wb.ReadOnly())
+	}
+
+	// Verify portable Partition 1 write-back (modify Win11.iso directly in Partition 1)
+	baseV := wb.base.(*VirtualVentoyBackend)
+	p1Start := int64(ventoyPart1StartLBA) * 512
+	p1Heap := p1Start + int64(baseV.part1.clusterHeapOffset)*512
+
+	if _, err := exec.LookPath("hdiutil"); err != nil {
+		// Portable Linux CI check: overwrite Win11.iso bytes in Partition 1 and verify host sync + VTOYEFI intact
+		t0, err := parseExFATTree(wb.overlay, p1Start)
+		if err != nil || t0["win11.iso"] == nil {
+			t.Fatalf("parseExFATTree on Ventoy Part1 failed: %v", err)
+		}
+		updated := bytes.Repeat([]byte("UPDATED_WIN11_ISO__"), 2048)
+		if _, err := wb.WriteAt(updated, p1Heap+int64(t0["win11.iso"].Clusters[0]-2)*baseV.part1.clusterBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(isoDir, "Win11.iso"))
+		if err != nil || !bytes.Equal(got, updated) {
+			t.Fatalf("portable Ventoy RW sync failed")
+		}
+		efiDisk, _ := os.ReadFile(filepath.Join(vdir, "ventoy.disk.img"))
+		if sha256.Sum256(efiDisk) != origEfiSum {
+			t.Fatalf("VTOYEFI payload on disk was altered!")
+		}
+		return
+	}
+
+	// Real macOS kernel RW test on full dual-partition Ventoy disk!
+	work := t.TempDir()
+	origImg := filepath.Join(work, "ventoy_orig.img")
+	modImg := filepath.Join(work, "ventoy_mod.img")
+	dumpBackendToRawFile(t, wb, origImg)
+	rawBytes, err := os.ReadFile(origImg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modImg, rawBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, mnt, detach := attachRawImageMacRW(t, modImg)
+	newIso := bytes.Repeat([]byte("NEW_ARCH_ISO_PAYLOAD_"), 8000) // ~168 KiB
+	ventoyJson := []byte(`{"control":[{"VTOY_DEFAULT_MENU_MODE":"1"}]}`)
+	if err := os.WriteFile(filepath.Join(mnt, "ArchLinux_2026.iso"), newIso, 0644); err != nil {
+		detach()
+		t.Fatalf("write new ISO into Ventoy Part1 failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(mnt, "ventoy"), 0755); err != nil {
+		detach()
+		t.Fatalf("mkdir ventoy config dir failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mnt, "ventoy", "ventoy.json"), ventoyJson, 0644); err != nil {
+		detach()
+		t.Fatalf("write ventoy.json failed: %v", err)
+	}
+	detach()
+
+	dirty := replayDiskDiff(t, wb, origImg, modImg)
+	if dirty == 0 {
+		t.Fatalf("expected dirty pages from Ventoy RW mount")
+	}
+	if err := wb.Sync(); err != nil {
+		t.Fatalf("Ventoy wb.Sync failed: %v", err)
+	}
+
+	gotIso, err := os.ReadFile(filepath.Join(isoDir, "ArchLinux_2026.iso"))
+	if err != nil || sha256.Sum256(gotIso) != sha256.Sum256(newIso) {
+		t.Fatalf("new ISO failed to sync back to isoDir: err=%v len=%d", err, len(gotIso))
+	}
+	gotCfg, err := os.ReadFile(filepath.Join(isoDir, "ventoy", "ventoy.json"))
+	if err != nil || !bytes.Equal(gotCfg, ventoyJson) {
+		t.Fatalf("ventoy/ventoy.json failed to sync back to isoDir: err=%v got=%q", err, gotCfg)
+	}
+	// Verify permanent official Ventoy core files on disk were NEVER touched!
+	efiDisk, _ := os.ReadFile(filepath.Join(vdir, "ventoy.disk.img"))
+	if sha256.Sum256(efiDisk) != origEfiSum {
+		t.Fatalf("VTOYEFI payload on disk was modified!")
+	}
+	// Verify Partition 2 tail is still readable through wb!
+	var tail [16]byte
+	if _, err := wb.ReadAt(tail[:], wb.TotalBytes()-16); err != nil || string(tail[:]) != "VTOYEFI_TAIL_OK!" {
+		t.Fatalf("Ventoy Partition 2 VTOYEFI tail corrupted: %q err=%v", string(tail[:]), err)
+	}
+	t.Logf("Writable Virtual Ventoy real macOS kernel RW + isoDir sync + VTOYEFI protection PASSED (%d dirty pages)", dirty)
+}

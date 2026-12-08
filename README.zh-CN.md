@@ -53,7 +53,8 @@
 
 ## 核心功能
 
-- **虚拟 Ventoy 模式** — 指向手机里的 ISO 文件夹，插上电脑直接进入 Ventoy 菜单选择启动哪个系统，无需在手机端逐个切换，无需复制或解压 ISO，支持大于 4 GB 镜像及 UEFI / 传统 BIOS 双启。
+- **虚拟 Ventoy 模式（支持只读 / 可写）** — 指向手机里的 ISO 文件夹，插上电脑直接进入 Ventoy 菜单选择启动系统，无需复制或解压 ISO，支持大于 4 GB 镜像及 UEFI / BIOS 双启；开启可选**可写模式**后可直接在电脑端拖入新 ISO 或编辑 `ventoy.json`。
+- **多模式 USB 任意组合** — 一根数据线同时开启多种 USB 角色，例如 **Ventoy + NCM + ADB**、**exFAT 读写盘 + ADB + 触控板** 等。NCM、RNDIS、ADB、MTP 与精确式触控板均可独立叠加或关闭，互不打断。
 - **任意文件夹映射为可读写虚拟 U 盘** — 零拷贝将手机任意文件夹直接映射为标准 **exFAT**（支持 >4 GB 大文件）或 **FAT32** 虚拟磁盘，支持只读或**可写实时同步落盘**，Windows 分配真实盘符、macOS 访达免驱直挂、Linux / BIOS / UEFI 通用识别。
 - **零拷贝 ISO 与多 LUN 挂载** — 直接挂载原始 Windows、Linux 与 WinPE 镜像为虚拟 FAT32 启动盘、DVD-ROM 光驱或原始硬盘（最多 8 个 LUN），内置手机端空白镜像创建。
 - **1000 Hz Windows / Mac 触控板与全键盘** — 原生模拟 **Windows 精确式触控板**、**Apple 妙控板 2**（支持 macOS 原生手势与双指惯性滚动）以及 BIOS 通用键鼠，配备完整 **F1–F12** 功能键与粘滞修饰键。
@@ -76,9 +77,13 @@
 # 查看当前状态
 ghostport status
 
-# 一键安装官方 Ventoy 核心并挂载 ISO 文件夹
+# 一键安装官方 Ventoy 核心并挂载 ISO 文件夹（可选 --rw 可写与 --ncm / --adb 组合）
 ghostport ventoy install auto
-ghostport ventoy mount /sdcard/GhostPort
+ghostport ventoy mount /sdcard/GhostPort --rw --ncm
+
+# 任意叠加或独立开关 NCM、RNDIS、ADB、MTP 与虚拟触控板
+ghostport composite --ncm --adb --ptp
+ghostport adb on | off
 
 # 将任意文件夹映射为可读写虚拟 exFAT 或 FAT32 U 盘（去掉 --rw 则为只读）
 ghostport mount-dir /sdcard/Download --exfat --rw

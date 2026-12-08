@@ -202,4 +202,10 @@
     <string name="action_mount_folder">立即映射掛載</string>
     <string name="folder_rw_title">允許電腦寫入（即時同步至資料夾）</string>
     <string name="folder_rw_desc">電腦端新建、修改、重新命名與刪除將自動寫回此手機資料夾</string>
+    <string name="ventoy_rw_title">允許電腦寫入（直接放入/編輯 ISO）</string>
+    <string name="ventoy_rw_desc">分區 1 寫入即時同步回 ISO 目錄，Ventoy 引導與 EFI 分區維持唯讀保護</string>
+    <string name="combo_with_label">多模式組合（可同時開啟）</string>
+    <string name="sys_mode_adb">ADB 除錯</string>
+    <string name="sys_combo_desc">可與虛擬 Ventoy / 虛擬碟自由疊加開啟 NCM、RNDIS、ADB 與 MTP（點「僅充電」一鍵重設）</string>
+    <string name="status_adb">ADB 除錯</string>
 </resources>

@@ -18,7 +18,7 @@ if [[ -f "$SSH_KEY" ]]; then
   SSH_OPTS+=(-i "$SSH_KEY")
 fi
 
-echo "=== Deploying GhostPort v1.1.0 to $PHONE_IP:$SSH_PORT ==="
+echo "=== Deploying GhostPort v1.2.0 to $PHONE_IP:$SSH_PORT ==="
 scp "${SSH_OPTS[@]}" -P "$SSH_PORT" "$APK_PATH" "$PHONE_IP":~/GhostPort.apk
 
 ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "$PHONE_IP" '

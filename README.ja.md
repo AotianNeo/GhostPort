@@ -53,7 +53,8 @@
 
 ## 主な機能
 
-- **仮想 Ventoy モード** — ISO フォルダを指定するだけで、PC 起動時の Ventoy メニューから直接 OS を選んでブート可能。展開もコピーも不要で、4 GB 超の ISO や UEFI / レガシー BIOS に対応します。
+- **仮想 Ventoy モード（読み取り専用 / 読み書き対応）** — ISO フォルダを指定するだけで、PC 起動時の Ventoy メニューから直接 OS を選択可能。展開もコピーも不要で 4 GB 超の ISO・UEFI / BIOS に対応し、オプションの**読み書きモード**で PC から直接 ISO 追加や `ventoy.json` 編集もできます。
+- **マルチモード USB 複合マトリクス** — 1 本のケーブルで **Ventoy + NCM + ADB** や **exFAT 読み書き + ADB + トラックパッド** など複数機能を同時有効化。NCM・RNDIS・ADB・MTP・高精度タッチパッドを仮想ドライブを保ったまま個別に ON/OFF できます。
 - **任意フォルダの仮想 USB ドライブ化（読み書き対応）** — 端末内の任意フォルダをゼロコピーで **exFAT**（4 GB 超対応）または **FAT32** の仮想 USB メモリとして公開。PC からの書き込みをフォルダへ自動反映でき、Windows・macOS Finder・Linux・BIOS・UEFI でそのまま認識されます。
 - **ゼロコピー ISO＆マルチ LUN マウント** — Windows・Linux・WinPE の生 ISO を仮想 FAT32・DVD-ROM・生ディスクとして最大 8 LUN までマウント可能。端末上で空イメージの作成もできます。
 - **1000 Hz Windows / Mac トラックパッド＆フルキーボード** — **Windows 高精度タッチパッド**、**Apple Magic Trackpad 2**（macOS ジェスチャ・慣性スクロール対応）、汎用 BIOS マウスに加え、スティッキー修飾キー付きの **F1〜F12** キーボードを備えます。
@@ -76,9 +77,13 @@ Termux から `ghostport` コマンドで直接操作できます：
 # 現在の状態を確認
 ghostport status
 
-# 公式 Ventoy コアを導入し ISO フォルダを起動
+# 公式 Ventoy コアを導入し ISO フォルダを起動（--rw / --ncm / --adb の同時指定可）
 ghostport ventoy install auto
-ghostport ventoy mount /sdcard/GhostPort
+ghostport ventoy mount /sdcard/GhostPort --rw --ncm
+
+# NCM・RNDIS・ADB・MTP・HID を稼働中のモードへ動的に組み合わせ
+ghostport composite --ncm --adb --ptp
+ghostport adb on | off
 
 # 任意フォルダを読み書き可能な仮想 exFAT または FAT32 ドライブとしてマウント
 ghostport mount-dir /sdcard/Download --exfat --rw
