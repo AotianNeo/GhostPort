@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GhostPort" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">#F8FAFC</item>
+        <item name="android:colorBackground">#F8FAFC</item>
+        <item name="android:statusBarColor">#F8FAFC</item>
+        <item name="android:navigationBarColor">#F8FAFC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#0284C7</item>
+    </style>
+
+    <style name="Theme.UsbDeck" parent="Theme.GhostPort" />
+
+    <color name="bg_light">#F8FAFC</color>
+    <color name="bg_dark">#090D16</color>
+    <color name="accent_blue">#0284C7</color>
+    <color name="accent_cyan">#38BDF8</color>
+</resources>

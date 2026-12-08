@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 應用程式與分頁 -->
+    <string name="app_name">GhostPort</string>
+    <string name="tile_label">GhostPort</string>
+    <string name="tab_boot">啟動碟</string>
+    <string name="tab_input">觸控鍵鼠</string>
+    <string name="tab_system">系統</string>
+
+    <!-- 常用操作 -->
+    <string name="action_refresh">重新整理</string>
+    <string name="action_start_service">啟動服務</string>
+    <string name="action_retry_after_root">授權後重試</string>
+    <string name="action_eject">退出</string>
+    <string name="action_eject_all">全部退出</string>
+    <string name="action_mount">掛載</string>
+    <string name="action_mounted_badge">已掛載</string>
+    <string name="action_dirs">資料夾</string>
+    <string name="action_add">新增</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_done">完成</string>
+    <string name="action_delete">刪除</string>
+    <string name="action_create">建立</string>
+    <string name="action_mount_now">立即掛載</string>
+    <string name="action_send">傳送</string>
+    <string name="action_close">關閉</string>
+    <string name="action_enable">啟用</string>
+    <string name="action_heal">修復 USB</string>
+    <string name="action_sys_popup">系統 USB 設定</string>
+    <string name="action_restart_service">重啟服務</string>
+    <string name="action_copy_diag">複製診斷資訊</string>
+    <string name="action_expand">展開</string>
+    <string name="action_collapse">收合</string>
+    <string name="action_reset_default">還原預設</string>
+    <string name="action_browse_dir">瀏覽資料夾</string>
+    <string name="action_manual_input">手動輸入</string>
+    <string name="action_sys_picker">系統選取器</string>
+    <string name="action_set_default">設為預設</string>
+    <string name="action_remove">移除</string>
+    <string name="action_add_current_dir">新增此資料夾</string>
+    <string name="action_up_dir">上一層資料夾</string>
+
+    <!-- 狀態與 Root -->
+    <string name="status_connecting">連線中…</string>
+    <string name="status_starting">正在啟動服務…</string>
+    <string name="status_needs_root">需要 Root 權限</string>
+    <string name="status_offline">服務未執行</string>
+    <string name="status_charging">僅充電</string>
+    <string name="status_charge_paused">已暫停充電</string>
+    <string name="status_mtp">MTP 檔案傳輸</string>
+    <string name="status_ptp">PTP 相機傳輸</string>
+    <string name="status_rndis">USB 網路共用 (RNDIS)</string>
+    <string name="status_ncm">USB 乙太網路 (NCM)</string>
+    <string name="status_hid_mouse">通用滑鼠</string>
+    <string name="status_hid_ptp">Win 精確式觸控板</string>
+    <string name="status_hid_apple">Apple 巧控板</string>
+    <string name="status_mounted_n">已掛載 %1$d 部磁碟</string>
+    <string name="root_prompt_missing">找不到 su 執行檔。請安裝 Magisk、KernelSU 或 APatch 以啟用 USB Gadget 控制。</string>
+    <string name="root_prompt_denied">Root 權限遭拒。請於權限管理中允許 GhostPort 並點擊重試。</string>
+
+    <!-- 啟動碟與掛載模式 -->
+    <string name="boot_local_images">本機映像檔 (%1$d)</string>
+    <string name="boot_scan_prefix">掃描位置：%1$s</string>
+    <string name="boot_empty_hint">找不到 ISO 或 IMG 映像檔。請新增掃描資料夾或匯入檔案。</string>
+    <string name="boot_active_multi">已掛載 %1$d 部虛擬磁碟機</string>
+    <string name="boot_type_optical">光碟 ISO</string>
+    <string name="boot_type_hybrid">混合式 ISO</string>
+    <string name="boot_type_iso">ISO 映像檔</string>
+    <string name="boot_type_disk">磁碟映像檔</string>
+    <string name="mode_fat32_title">虛擬 FAT32 UEFI 啟動碟</string>
+    <string name="mode_fat32_desc">零拷貝 UEFI 啟動碟，相容 Windows、Linux 與 WinPE 安裝程式</string>
+    <string name="mode_dvd_title">虛擬 DVD 光碟機</string>
+    <string name="mode_dvd_desc">ISO-9660 / El Torito 光碟機模擬，支援傳統 BIOS 與 UEFI 開機</string>
+    <string name="mode_hdd_title">原生 USB 隨身碟 / 磁碟</string>
+    <string name="mode_hdd_desc">直通區塊裝置，適用混合式 ISO、IMG 與原始磁碟映像檔</string>
+    <string name="mode_recommended_tag">推薦</string>
+    <string name="mode_ro_disk">唯讀</string>
+    <string name="mode_rw_disk">可讀寫</string>
+    <string name="speed_usb2_compat">USB 2.0 相容</string>
+    <string name="speed_usb3_fast">USB 3.0 超高速</string>
+    <string name="strategy_composite_tag">複合裝置</string>
+    <string name="adv_options_closed">進階設定 ▾</string>
+    <string name="adv_options_open">進階設定 ▴</string>
+    <string name="adv_rw_title">允許主機寫入 (RW)</string>
+    <string name="adv_rw_desc">允許電腦直接寫入或修改已掛載的磁碟映像檔內容</string>
+    <string name="adv_usb3_title">強制啟用 USB 3.0 超高速</string>
+    <string name="adv_usb3_desc">在支援 SuperSpeed 的線材與主機驅動程式上提供更高速傳輸</string>
+    <string name="adv_append_title">額外掛載多部磁碟</string>
+    <string name="adv_append_desc">保留目前已掛載的磁碟機，並同時新增其他虛擬啟動碟</string>
+    <string name="adv_composite_title">保持鍵鼠連線（複合模式）</string>
+    <string name="adv_composite_desc">同時模擬虛擬啟動碟與免驅動程式 HID 鍵鼠觸控板</string>
+    <string name="adv_delete_image">刪除此映像檔</string>
+
+    <!-- 新增 / 刪除 / 建立 / 資料夾對話框 -->
+    <string name="add_dialog_title">新增映像檔</string>
+    <string name="add_import_file">匯入本機 ISO / IMG 檔案</string>
+    <string name="add_create_blank">建立空白磁碟映像檔</string>
+    <string name="delete_confirm_title">刪除映像檔</string>
+    <string name="delete_confirm_msg">確定永久刪除：%1$s</string>
+    <string name="create_img_title">建立空白磁碟映像檔</string>
+    <string name="create_img_filename">檔案名稱（儲存於 %1$s）</string>
+    <string name="create_img_size">容量大小 (MB)</string>
+    <string name="create_img_fs">檔案系統</string>
+    <string name="create_fs_fat32">FAT32（跨平台相容）</string>
+    <string name="create_fs_exfat">exFAT（支援大型檔案）</string>
+    <string name="create_fs_ext4">ext4（Linux）</string>
+    <string name="create_fs_raw">RAW（未格式化）</string>
+    <string name="dirs_dialog_title">映像檔掃描資料夾</string>
+    <string name="dirs_recursive_title">遞迴掃描子資料夾</string>
+    <string name="dirs_recursive_desc">掃描時一併搜尋所有子資料夾中的 ISO 與 IMG 映像檔</string>
+    <string name="dirs_browse_title">瀏覽儲存空間</string>
+    <string name="dirs_manual_title">手動輸入資料夾路徑</string>
+    <string name="dirs_images_count">%1$d 個映像檔</string>
+    <string name="dirs_empty">尚未設定掃描資料夾</string>
+    <string name="dirs_added">已新增資料夾</string>
+    <string name="dirs_no_subdirs">此目錄下沒有子資料夾</string>
+
+    <!-- 虛擬觸控板與鍵盤 -->
+    <string name="input_header_active">%1$s 運作中</string>
+    <string name="input_header_idle">觸控鍵鼠尚未啟用</string>
+    <string name="input_mode_ptp">Win 精確式觸控板</string>
+    <string name="input_mode_apple">Apple 觸控板</string>
+    <string name="input_mode_mouse">通用滑鼠</string>
+    <string name="input_hint_ptp">1000 Hz Windows 精確式觸控板 · 單指移動 · 雙指捲動/右鍵 · 三四指手勢</string>
+    <string name="input_hint_apple">1000 Hz Apple 巧控板協定 · 原生 macOS 多指手勢與慣性捲動</string>
+    <string name="input_hint_mouse">通用 HID 滑鼠 · 單指移動 · 輕點左鍵 · 雙指輕點右鍵 · 雙指捲動</string>
+    <string name="input_hint_disabled">啟用上方觸控鍵鼠設定，將螢幕化身為 1000 Hz USB 觸控板</string>
+    <string name="input_dragging_hint">拖曳中 · 抬起手指放開</string>
+    <string name="input_btn_left">左鍵</string>
+    <string name="input_btn_right">右鍵</string>
+    <string name="input_btn_wup">上捲 ↑</string>
+    <string name="input_btn_wdn">下捲 ↓</string>
+    <string name="input_kbd_section_fn">F1–F12</string>
+    <string name="input_kbd_section_nav">導覽與快捷鍵</string>
+    <string name="input_text_hint">輸入文字以透過 USB 鍵盤傳送…</string>
+    <string name="input_hz_badge">%1$d Hz · %2$d指</string>
+
+    <!-- 系統設定與硬體診斷 -->
+    <string name="sys_usb_modes">標準 USB 模式</string>
+    <string name="sys_mode_charging">僅充電</string>
+    <string name="sys_mode_mtp">檔案傳輸 (MTP)</string>
+    <string name="sys_mode_ptp">相機傳輸 (PTP)</string>
+    <string name="sys_mode_rndis">USB 網路共用 (RNDIS)</string>
+    <string name="sys_mode_ncm">USB 乙太網路 (NCM)</string>
+    <string name="sys_charge_title">暫停 USB 充電</string>
+    <string name="sys_charge_desc">電量 %1$s%% · %2$s</string>
+    <string name="sys_language_title">語言設定</string>
+    <string name="sys_language_desc">即時切換介面語言設定，無需重啟背景服務</string>
+    <string name="lang_system">跟隨系統</string>
+    <string name="sys_diag_title">硬體與驅動程式診斷</string>
+    <string name="diag_runtime">執行環境</string>
+    <string name="diag_engine">儲存引擎</string>
+    <string name="diag_udc">UDC 控制器</string>
+    <string name="diag_vid_pid">VID / PID</string>
+    <string name="diag_configfs">ConfigFS 功能</string>
+    <string name="diag_os_desc">OS 描述元</string>
+    <string name="diag_hal">USB HAL</string>
+    <string name="diag_typec">Type-C 角色</string>
+    <string name="diag_pids">處理程序 PID</string>
+    <string name="diag_standalone_mode">獨立 APK · v%1$s</string>
+
+    <!-- 提示訊息與預覽 -->
+    <string name="toast_busy">操作執行中…</string>
+    <string name="toast_done">完成</string>
+    <string name="toast_failed">失敗：%1$s</string>
+    <string name="toast_copied">已複製診斷資訊</string>
+    <string name="toast_sent">已傳送</string>
+    <string name="toast_starting">正在啟動 GhostPort 服務…</string>
+    <string name="toast_mounting">正在掛載虛擬啟動碟…</string>
+    <string name="toast_unmounting">正在退出虛擬啟動碟…</string>
+    <string name="toast_switching">正在切換 USB 模式…</string>
+    <string name="toast_enabling_hid">正在啟用觸控鍵鼠…</string>
+    <string name="toast_disabling_hid">正在停用觸控鍵鼠…</string>
+    <string name="toast_restarting">正在重啟服務…</string>
+    <string name="demo_banner_label">預覽模式</string>
+</resources>

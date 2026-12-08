@@ -1,0 +1,502 @@
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+// ==================== Linux FunctionFS Constants ====================
+
+const (
+	ffsDescriptorsMagicV2 = 3
+	ffsStringsMagic       = 2
+
+	ffsHasFSDesc = 1
+	ffsHasHSDesc = 2
+	ffsHasSSDesc = 4
+
+	ffsEventBind    = 0
+	ffsEventUnbind  = 1
+	ffsEventEnable  = 2
+	ffsEventDisable = 3
+	ffsEventSetup   = 4
+	ffsEventSuspend = 5
+	ffsEventResume  = 6
+
+	usbBulkResetRequest = 0xFF
+	usbBulkGetMaxLun    = 0xFE
+
+	storageWakeLockName = "ghostport_storage"
+)
+
+// ==================== LUN Spec Parser ====================
+
+type lunFlags []string
+
+func (f *lunFlags) String() string { return strings.Join(*f, ",") }
+func (f *lunFlags) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+func openLunSpec(spec string) (*lunUnit, error) {
+	// Format: <idx>:<dvd|cdrom|disk|hdd|fat32>:<ro|rw>:<path>
+	parts := strings.SplitN(spec, ":", 4)
+	if len(parts) != 4 {
+		return nil, fmt.Errorf("invalid --lun spec %q (expected idx:dvd|disk|fat32:ro|rw:path)", spec)
+	}
+	idx, err := strconv.Atoi(parts[0])
+	if err != nil || idx < 0 || idx > 7 {
+		return nil, fmt.Errorf("invalid lun index in %q", spec)
+	}
+	mode := strings.ToLower(parts[1])
+	rwMode := strings.ToLower(parts[2])
+	imgPath := parts[3]
+
+	var backend BlockBackend
+	switch mode {
+	case "dvd", "cdrom":
+		backend, err = NewCachedFileBackend(imgPath, 2048, true, true, "DVD-ROM")
+	case "disk", "hdd":
+		isRo := rwMode != "rw"
+		backend, err = NewCachedFileBackend(imgPath, 512, isRo, false, "USB-HDD")
+	case "fat32", "vfat32":
+		backend, err = NewVirtualFAT32Backend(imgPath)
+	default:
+		return nil, fmt.Errorf("invalid lun mode %q (expected dvd|disk|fat32)", mode)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &lunUnit{
+		index:   idx,
+		path:    imgPath,
+		backend: backend,
+	}, nil
+}
+
+// ==================== FunctionFS Descriptor Builders ====================
+
+func buildDescriptors() []byte {
+	intf := []byte{
+		9,    // bLength
+		4,    // USB_DT_INTERFACE
+		0,    // bInterfaceNumber (strictly Interface 0 in pure boot mode!)
+		0,    // bAlternateSetting
+		2,    // bNumEndpoints
+		0x08, // USB_CLASS_MASS_STORAGE
+		0x06, // USB_SC_SCSI
+		0x50, // USB_PR_BULK
+		1,    // iInterface
+	}
+	fsIn := []byte{7, 5, 0x81, 0x02, 64, 0, 0}
+	fsOut := []byte{7, 5, 0x02, 0x02, 64, 0, 0}
+
+	hsIn := []byte{7, 5, 0x81, 0x02, 0x00, 0x02, 0}
+	hsOut := []byte{7, 5, 0x02, 0x02, 0x00, 0x02, 0}
+
+	ssIn := []byte{7, 5, 0x81, 0x02, 0x00, 0x04, 0}
+	ssComp := []byte{6, 0x30, 0, 0, 0, 0}
+	ssOut := []byte{7, 5, 0x02, 0x02, 0x00, 0x04, 0}
+
+	var body []byte
+	body = append(body, intf...)
+	body = append(body, fsIn...)
+	body = append(body, fsOut...)
+	body = append(body, intf...)
+	body = append(body, hsIn...)
+	body = append(body, hsOut...)
+	body = append(body, intf...)
+	body = append(body, ssIn...)
+	body = append(body, ssComp...)
+	body = append(body, ssOut...)
+	body = append(body, ssComp...)
+
+	totalLen := uint32(24 + len(body))
+	buf := make([]byte, 24, totalLen)
+	binary.LittleEndian.PutUint32(buf[0:4], ffsDescriptorsMagicV2)
+	binary.LittleEndian.PutUint32(buf[4:8], totalLen)
+	binary.LittleEndian.PutUint32(buf[8:12], ffsHasFSDesc|ffsHasHSDesc|ffsHasSSDesc)
+	binary.LittleEndian.PutUint32(buf[12:16], 3)
+	binary.LittleEndian.PutUint32(buf[16:20], 3)
+	binary.LittleEndian.PutUint32(buf[20:24], 5)
+	buf = append(buf, body...)
+	return buf
+}
+
+func buildStrings() []byte {
+	const str = "GhostPort Storage\x00"
+	totalLen := uint32(16 + 2 + len(str))
+	buf := make([]byte, 18, totalLen)
+	binary.LittleEndian.PutUint32(buf[0:4], ffsStringsMagic)
+	binary.LittleEndian.PutUint32(buf[4:8], totalLen)
+	binary.LittleEndian.PutUint32(buf[8:12], 1)
+	binary.LittleEndian.PutUint32(buf[12:16], 1)
+	binary.LittleEndian.PutUint16(buf[16:18], 0x0409)
+	buf = append(buf, []byte(str)...)
+	return buf
+}
+
+// ==================== Raw Syscall & Process Hardening Helpers ====================
+
+func rawBulkRead(fd int, buf []byte) (int, error) {
+	var ptr uintptr
+	var zero byte
+	if len(buf) > 0 {
+		ptr = uintptr(unsafe.Pointer(&buf[0]))
+	} else {
+		ptr = uintptr(unsafe.Pointer(&zero))
+	}
+	n, _, errno := syscall.Syscall(syscall.SYS_READ, uintptr(fd), ptr, uintptr(len(buf)))
+	if errno == 0 {
+		return int(n), nil
+	}
+	return -1, errno
+}
+
+func rawBulkWrite(fd int, buf []byte) (int, error) {
+	var ptr uintptr
+	var zero byte
+	if len(buf) > 0 {
+		ptr = uintptr(unsafe.Pointer(&buf[0]))
+	} else {
+		ptr = uintptr(unsafe.Pointer(&zero))
+	}
+	// Never blindly retry EINTR on FunctionFS Bulk-IN: kernel ffs_epfile_io dequeues
+	// the in-flight USB request on signal interruption, so retrying from offset 0 would
+	// corrupt the host stream. Keep async preemption disabled (GODEBUG=asyncpreemptoff=1).
+	n, _, errno := syscall.Syscall(syscall.SYS_WRITE, uintptr(fd), ptr, uintptr(len(buf)))
+	if errno == 0 {
+		return int(n), nil
+	}
+	return -1, errno
+}
+
+func writeBulkAll(fd int, buf []byte) error {
+	if len(buf) == 0 {
+		_, err := rawBulkWrite(fd, nil)
+		return err
+	}
+	off := 0
+	for off < len(buf) {
+		n, err := rawBulkWrite(fd, buf[off:])
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		off += n
+	}
+	return nil
+}
+
+func rawRead(fd int, buf []byte) (int, error) {
+	var ptr uintptr
+	var zero byte
+	if len(buf) > 0 {
+		ptr = uintptr(unsafe.Pointer(&buf[0]))
+	} else {
+		ptr = uintptr(unsafe.Pointer(&zero))
+	}
+	for {
+		n, _, errno := syscall.Syscall(syscall.SYS_READ, uintptr(fd), ptr, uintptr(len(buf)))
+		if errno == 0 {
+			return int(n), nil
+		}
+		if errno == syscall.EINTR {
+			continue
+		}
+		return -1, errno
+	}
+}
+
+func rawWrite(fd int, buf []byte) (int, error) {
+	var ptr uintptr
+	var zero byte
+	if len(buf) > 0 {
+		ptr = uintptr(unsafe.Pointer(&buf[0]))
+	} else {
+		ptr = uintptr(unsafe.Pointer(&zero))
+	}
+	for {
+		n, _, errno := syscall.Syscall(syscall.SYS_WRITE, uintptr(fd), ptr, uintptr(len(buf)))
+		if errno == 0 {
+			return int(n), nil
+		}
+		if errno == syscall.EINTR {
+			continue
+		}
+		return -1, errno
+	}
+}
+
+func writeAll(fd int, buf []byte) error {
+	if len(buf) == 0 {
+		_, err := rawWrite(fd, nil)
+		return err
+	}
+	off := 0
+	for off < len(buf) {
+		n, err := rawWrite(fd, buf[off:])
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		off += n
+	}
+	return nil
+}
+
+func haltEndpoint(epFd int, isIn bool) {
+	var dummy [1]byte
+	if isIn {
+		_, _ = rawRead(epFd, dummy[:])
+	} else {
+		_, _ = rawWrite(epFd, dummy[:])
+	}
+}
+
+func hardenProcess(lockName string) {
+	// Immune from Android Low Memory Killer during long OS installations / active HID sessions
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("-1000\n"), 0644)
+	// Prevent screen-off deep suspend from throttling/dropping USB DWC3 during boot or touch streaming
+	_ = os.WriteFile("/sys/power/wake_lock", []byte(lockName+"\n"), 0644)
+}
+
+func releaseWakeLock(lockName string) {
+	_ = os.WriteFile("/sys/power/wake_unlock", []byte(lockName+"\n"), 0644)
+}
+
+// ==================== EP0 Control Event Loop ====================
+
+func (e *botEngine) runEp0Loop() {
+	var evBuf [12]byte
+	for !e.stopping.Load() {
+		n, err := rawRead(e.ep0Fd, evBuf[:])
+		if err != nil {
+			if e.stopping.Load() {
+				return
+			}
+			if errors.Is(err, syscall.EAGAIN) {
+				continue
+			}
+			log.Printf("[ep0] read error: %v", err)
+			return
+		}
+		if n < 12 {
+			continue
+		}
+		evType := evBuf[8]
+		switch evType {
+		case ffsEventBind:
+			log.Printf("[ep0] FUNCTIONFS_BIND")
+		case ffsEventUnbind:
+			log.Printf("[ep0] FUNCTIONFS_UNBIND")
+			e.setEnabled(false)
+		case ffsEventEnable:
+			log.Printf("[ep0] FUNCTIONFS_ENABLE")
+			e.resetAllLuns()
+			e.setEnabled(true)
+		case ffsEventDisable:
+			log.Printf("[ep0] FUNCTIONFS_DISABLE")
+			e.setEnabled(false)
+		case ffsEventSuspend:
+			if e.verbose {
+				log.Printf("[ep0] FUNCTIONFS_SUSPEND")
+			}
+		case ffsEventResume:
+			if e.verbose {
+				log.Printf("[ep0] FUNCTIONFS_RESUME")
+			}
+		case ffsEventSetup:
+			reqType := evBuf[0]
+			req := evBuf[1]
+			wValue := binary.LittleEndian.Uint16(evBuf[2:4])
+			wIndex := binary.LittleEndian.Uint16(evBuf[4:6])
+			wLength := binary.LittleEndian.Uint16(evBuf[6:8])
+			e.handleSetup(reqType, req, wValue, wIndex, wLength)
+		}
+	}
+}
+
+func (e *botEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint16) {
+	// Class | Interface | IN -> GET_MAX_LUN (0xFE)
+	if reqType == 0xA1 && req == usbBulkGetMaxLun && wValue == 0 && wLength >= 1 {
+		if e.verbose {
+			log.Printf("[ep0] GET_MAX_LUN (iface=%d) -> %d", wIndex, e.maxLun)
+		}
+		_, _ = rawWrite(e.ep0Fd, []byte{e.maxLun})
+		return
+	}
+	// Class | Interface | OUT -> BULK_ONLY_MASS_STORAGE_RESET (0xFF)
+	if reqType == 0x21 && req == usbBulkResetRequest && wValue == 0 && wLength == 0 {
+		log.Printf("[ep0] BULK_ONLY_MASS_STORAGE_RESET (iface=%d)", wIndex)
+		e.resetAllLuns()
+		_, _ = rawRead(e.ep0Fd, nil)
+		return
+	}
+
+	log.Printf("[ep0] stalling unknown setup reqType=0x%02x req=0x%02x val=0x%04x idx=0x%04x len=%d",
+		reqType, req, wValue, wIndex, wLength)
+	var dummy [1]byte
+	if (reqType & 0x80) != 0 {
+		_, _ = rawRead(e.ep0Fd, dummy[:])
+	} else {
+		_, _ = rawWrite(e.ep0Fd, dummy[:])
+	}
+}
+
+// ==================== Main ====================
+
+func main() {
+	ffsDir := flag.String("ffs", "/dev/usb-ffs/ghostport", "FunctionFS mountpoint directory")
+	readyFile := flag.String("ready-file", "", "Optional path written with READY once FunctionFS descriptors are registered")
+	inspectISO := flag.String("inspect-iso", "", "Inspect an ISO image for Zero-Copy FAT32 compatibility and exit")
+	hidMode := flag.String("hid-mode", "", "Precision HID mode: ptp (Windows Precision Touchpad) or apple (Apple Magic Trackpad 2)")
+	streamPort := flag.Int("stream-port", 22293, "Loopback TCP port for 36-byte binary HID frames")
+	tokenFile := flag.String("token-file", "", "Path to RPC authentication token file for HID stream server")
+	verbose := flag.Bool("v", false, "Verbose SCSI/EP0/HID logging")
+	var lunsRaw lunFlags
+	flag.Var(&lunsRaw, "lun", "LUN spec <idx>:<dvd|disk|fat32>:<ro|rw>:<path> (repeatable)")
+	flag.Parse()
+
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	if *inspectISO != "" {
+		v, err := NewVirtualFAT32Backend(*inspectISO)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
+			os.Exit(1)
+		}
+		defer v.Close()
+		fmt.Printf("OK format=%s label=%q files=%d dirs=%d max_file=%d vfat_bytes=%d\n",
+			v.tree.Format, strings.TrimSpace(string(v.volLabel[:])),
+			v.tree.FileCount, v.tree.DirCount, v.tree.MaxFileSize, v.TotalBytes())
+		os.Exit(0)
+	}
+
+	if *hidMode != "" {
+		runHidMode(*hidMode, *ffsDir, *readyFile, *streamPort, *tokenFile, *verbose)
+		return
+	}
+
+	if len(lunsRaw) == 0 {
+		log.Fatalf("at least one --lun is required (or specify --hid-mode ptp|apple)")
+	}
+
+	hardenProcess(storageWakeLockName)
+	defer releaseWakeLock(storageWakeLockName)
+
+	maxIdx := 0
+	parsed := make(map[int]*lunUnit)
+	for _, sp := range lunsRaw {
+		u, err := openLunSpec(sp)
+		if err != nil {
+			log.Fatalf("lun error: %v", err)
+		}
+		parsed[u.index] = u
+		if u.index > maxIdx {
+			maxIdx = u.index
+		}
+	}
+	lunSlice := make([]*lunUnit, maxIdx+1)
+	for idx, u := range parsed {
+		lunSlice[idx] = u
+		log.Printf("LUN %d ready: mode=%s ro=%v blocks=%d blockSize=%d bytes=%d path=%s",
+			idx, u.backend.ModeName(), u.isRO(), u.numBlks(), u.blkSize(), u.backend.TotalBytes(), u.path)
+	}
+	defer func() {
+		for _, u := range lunSlice {
+			if u != nil && u.backend != nil {
+				_ = u.backend.Close()
+			}
+		}
+	}()
+
+	ep0Path := filepath.Join(*ffsDir, "ep0")
+	ep0Fd, err := syscall.Open(ep0Path, syscall.O_RDWR, 0)
+	if err != nil {
+		log.Fatalf("open %s: %v", ep0Path, err)
+	}
+	defer syscall.Close(ep0Fd)
+
+	descs := buildDescriptors()
+	if err := writeAll(ep0Fd, descs); err != nil {
+		log.Fatalf("write descriptors to ep0 (%d bytes): %v", len(descs), err)
+	}
+	strs := buildStrings()
+	if err := writeAll(ep0Fd, strs); err != nil {
+		log.Fatalf("write strings to ep0 (%d bytes): %v", len(strs), err)
+	}
+
+	ep1Path := filepath.Join(*ffsDir, "ep1")
+	ep2Path := filepath.Join(*ffsDir, "ep2")
+	epInFd, err := syscall.Open(ep1Path, syscall.O_RDWR, 0)
+	if err != nil {
+		log.Fatalf("open %s: %v", ep1Path, err)
+	}
+	defer syscall.Close(epInFd)
+
+	epOutFd, err := syscall.Open(ep2Path, syscall.O_RDWR, 0)
+	if err != nil {
+		log.Fatalf("open %s: %v", ep2Path, err)
+	}
+	defer syscall.Close(epOutFd)
+
+	log.Printf("GhostPort v1.0.0 Go Storage Engine ready (maxLun=%d, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
+	if *readyFile != "" {
+		_ = os.WriteFile(*readyFile, []byte("READY\n"), 0600)
+	}
+
+	eng := &botEngine{
+		ep0Fd:   ep0Fd,
+		luns:    lunSlice,
+		maxLun:  byte(maxIdx),
+		verbose: *verbose,
+		ioBuf:   make([]byte, ioChunkBytes),
+	}
+	eng.tr = &ffsTransport{epIn: epInFd, epOut: epOutFd, stopping: &eng.stopping}
+	eng.stateCond = sync.NewCond(&eng.stateMu)
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		eng.runEp0Loop()
+	}()
+	go func() {
+		defer wg.Done()
+		eng.runBulkLoop()
+	}()
+
+	sig := <-sigCh
+	log.Printf("Received signal %v; shutting down GhostPort storage engine...", sig)
+	eng.stopping.Store(true)
+	eng.setEnabled(false)
+	_ = syscall.Close(epInFd)
+	_ = syscall.Close(epOutFd)
+	_ = syscall.Close(ep0Fd)
+	if *readyFile != "" {
+		_ = os.Remove(*readyFile)
+	}
+	releaseWakeLock(storageWakeLockName)
+	os.Exit(0)
+}

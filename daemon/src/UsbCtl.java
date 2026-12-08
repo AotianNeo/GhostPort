@@ -1,0 +1,4065 @@
+import android.app.ActivityThread;
+import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.hardware.usb.IUsbManager;
+import android.hardware.usb.UsbManager;
+import android.hardware.usb.gadget.IUsbGadget;
+import android.hardware.usb.gadget.IUsbGadgetCallback;
+import android.net.TetheringManager;
+import android.os.DeadObjectException;
+import android.os.FileObserver;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.ServiceManager;
+import android.os.SystemClock;
+import android.os.SystemProperties;
+import android.os.UserHandle;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * GhostPort v1.0.0 (UsbCtl) — Unified USB Mode, Virtual Drive & 3-Mode Precision HID Controller
+ * for Xiaomi 17 Pro Max (Android 16 / HyperOS 3 / Qualcomm msm-dwc3 / AIDL UsbGadget HAL).
+ *
+ * Key v1.0.0 architecture:
+ *  1. Unified Go userspace FunctionFS engine (ghostport-engine) for BOTH virtual drives & precision HID:
+ *     - Virtual Storage (`ffs.ghostport` @ `/dev/usb-ffs/ghostport`):
+ *       Virtual FAT32 USB-HDD, Hardened DVD-ROM (>2.2 GiB Windows ISO), Hardened USB-HDD.
+ *     - Precision HID (`ffs.gphid` @ `/dev/usb-ffs/gphid`, TCP stream port 22293):
+ *       Windows Precision Touchpad (5-finger PTP 1000 Hz) & Apple Magic Trackpad 2 (`05AC:0265` 1000 Hz).
+ *  2. Universal Boot Keyboard + 4-byte Boot Mouse (`hid.kbd` + `hid.mouse`, TCP stream port 22292).
+ *  3. Strict single-interface pure boot mode (Interface 0 ONLY, no HID/MTP/ADB/os_desc) with USB 2.0 default.
+ *  4. Never kills vendor.usbgadget-hal (SIGSTOP/SIGCONT preserves system_server AIDL proxy).
+ *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
+ */
+public final class UsbCtl {
+    public static final String VERSION = "1.0.0";
+
+    private static final String RUNTIME_DIR = "/data/adb/ghostport";
+    private static final String LOG_PATH = RUNTIME_DIR + "/ghostport.log";
+    private static final String LOG_OLD_PATH = RUNTIME_DIR + "/ghostport.log.1";
+    private static final long MAX_LOG_BYTES = 512 * 1024L;
+
+    private static final String LOCK_PATH = RUNTIME_DIR + "/.daemon.lock";
+    private static final String SAVED_MODE_PATH = RUNTIME_DIR + "/.saved_mode";
+    private static final String SAVED_SERIAL_PATH = RUNTIME_DIR + "/.saved_serial";
+    private static final String DIRS_CONFIG_PATH = RUNTIME_DIR + "/.dirs.json";
+    private static final String LEGACY_USBDECK_DIRS_CONFIG_PATH = "/data/adb/usbdeck/.dirs.json";
+    private static final String LEGACY_DIRS_CONFIG_PATH = "/data/adb/.usbdeck_dirs.json";
+    private static final String ROOT_TOKEN_PATH = RUNTIME_DIR + "/.rpc_token";
+    private static final String ENGINE_BIN = RUNTIME_DIR + "/ghostport-engine";
+    private static final String STORAGE_READY_PATH = RUNTIME_DIR + "/.engine_ready";
+    private static final String STORAGE_LOG_PATH = RUNTIME_DIR + "/engine.log";
+    private static final String HID_READY_PATH = RUNTIME_DIR + "/.hid_ready";
+    private static final String HID_LOG_PATH = RUNTIME_DIR + "/hid-engine.log";
+    private static final String APP_PKG = "io.ghostport.app";
+    private static final String APP_DATA_DIR = "/data/user/0/" + APP_PKG;
+    private static final String APP_TOKEN_PATH = APP_DATA_DIR + "/files/.rpc_token";
+
+    private static final int RPC_PORT = 22291;
+    private static final int HID_STREAM_PORT = 22292;
+    private static final int HID_TOUCH_STREAM_PORT = 22293;
+    private static final int MAX_LUNS = 8;
+    // Linux kernel f_mass_storage hard-caps cdrom=1 at 256*60*75 - 1 = 1,151,999 blocks (2048B each = 2.197 GiB)
+    private static final long KERNEL_CDROM_MAX_BYTES = 1151999L * 2048L;
+
+    private static final String GADGET_DIR = "/config/usb_gadget/g1";
+    private static final String CONFIG_DIR = GADGET_DIR + "/configs/b.1";
+    private static final String OS_DESC_DIR = GADGET_DIR + "/os_desc";
+    private static final String OS_DESC_LINK = OS_DESC_DIR + "/b.1";
+    private static final String MSC_FUNC_DIR = GADGET_DIR + "/functions/mass_storage.0";
+    private static final String FFS_STORAGE_FUNC_DIR = GADGET_DIR + "/functions/ffs.ghostport";
+    private static final String FFS_STORAGE_MNT_DIR = "/dev/usb-ffs/ghostport";
+    private static final String FFS_HID_FUNC_DIR = GADGET_DIR + "/functions/ffs.gphid";
+    private static final String FFS_HID_MNT_DIR = "/dev/usb-ffs/gphid";
+    private static final String LUN0_DIR = MSC_FUNC_DIR + "/lun.0";
+    private static final String NCM_FUNC_DIR = GADGET_DIR + "/functions/ncm.gs6";
+
+    private static final String MCA_INPUT_SUSPEND = "/sys/devices/platform/soc/soc:mca_charge_interface/input_suspend";
+    private static final String MCA_SUSPEND_STATUS = "/sys/devices/platform/soc/soc:mca_charge_interface/suspend_status";
+
+    private static final String USB_GADGET_AIDL = "android.hardware.usb.gadget.IUsbGadget/default";
+    private static final String HAL_PROC_NAME = "android.hardware.usb.gadget-service.qti";
+
+    private static final long FUNC_NONE = 0L;
+    private static final long FUNC_ADB = 1L;
+    private static final long FUNC_MTP = 4L;
+    private static final long FUNC_MIDI = 8L;
+    private static final long FUNC_PTP = 16L;
+    private static final long FUNC_RNDIS = 32L;
+    private static final long FUNC_NCM = 1024L;
+
+    private static final int TETHERING_USB = 1;
+    private static final int TETHERING_NCM = 4;
+
+    private static final AtomicInteger sOpId = new AtomicInteger(1000);
+    private static final AtomicInteger sHalTxId = new AtomicInteger(5000);
+
+    private static final String[] DEFAULT_IMAGE_DIRS = new String[]{
+            "/sdcard/GhostPort",
+            "/sdcard/UsbDeck",
+            "/sdcard/Documents",
+            "/sdcard/Download",
+            "/sdcard/SimpleBootISOs",
+            "/sdcard/DriveDroid",
+            "/sdcard/ISOs"
+    };
+
+    private static final String[] IMAGE_EXTS = new String[]{
+            ".iso", ".img", ".raw", ".bin", ".vhd"
+    };
+
+    private final Object mDirsLock = new Object();
+    private List<String> mImageDirs = new ArrayList<>(Arrays.asList(DEFAULT_IMAGE_DIRS));
+    private String mDefaultImageDir = "/sdcard/GhostPort";
+    private boolean mScanRecursive = true;
+
+    private final Object mUsbLock = new Object();
+    private Context mContext;
+    private Handler mMainHandler;
+    private final ExecutorService mWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "GhostPortWorker");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService mRpcPool = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "GhostPortRpc");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private FileObserver mLunObserver;
+    private FileLock mDaemonLock;
+    private FileOutputStream mLockStream;
+    private ServerSocket mRpcServer;
+
+    private volatile String mRpcToken = "";
+    private volatile int mSyncedAppUid = -1;
+    private volatile int mSystemServerPid = -1;
+
+    // Virtual drive & HID state
+    private final HidController mHid = new HidController();
+    private volatile boolean mVirtualDriveActive = false;
+    private volatile boolean mManagedByRpc = false;
+    private volatile String mMountStrategy = "pure";
+    private volatile String mUsbSpeed = "hs";          // "hs" (USB 2.0 default) or "ss" (USB 3.0)
+    private volatile String mRequestedEngine = "auto"; // "auto", "ghostport_go", "kernel"
+    private volatile String mActiveEngine = "none";    // "none", "ghostport_go", "kernel_msc"
+    private Process mFfsStorageProc = null;
+    private Process mFfsHidProc = null;
+    private volatile boolean mHidActive = false;
+    private volatile String mHidMode = "none";         // "none", "mouse", "ptp", "apple"
+    private volatile boolean mHidComposite = false;
+    private volatile boolean mTransitioning = false;
+    private volatile List<LunSpec> mActiveLuns = new ArrayList<>();
+
+    // USB connection & popup latch state
+    private volatile boolean mUsbConnected = false;
+    private volatile boolean mUsbConfigured = false;
+    private volatile boolean mDialogShownForSession = false;
+    private volatile boolean mPendingPopupOnUnlock = false;
+    private volatile long mSuppressPopupUntil = 0L;
+    private volatile long mLastSelfHealAt = 0L;
+    private int mEmptyUdcTicks = 0;
+    private int mPhysDisconnectTicks = 0;
+    private int mWatchdogCounter = 0;
+
+    private final Runnable mDebouncedLunCheck = () -> mWorker.execute(this::evaluateExternalLunState);
+    private final Runnable mDelayedPopupLaunch = () -> {
+        if (!mVirtualDriveActive && !mHidActive && !mTransitioning && mUsbConnected && mUsbConfigured
+                && SystemClock.elapsedRealtime() >= mSuppressPopupUntil) {
+            if (isScreenUnlocked()) {
+                mPendingPopupOnUnlock = false;
+                mWorker.execute(this::launchUsbChooserActivity);
+            } else {
+                mPendingPopupOnUnlock = true;
+            }
+        }
+    };
+
+    public static final class LunSpec {
+        public final int lun;
+        public final String displayPath;
+        public final String kernelPath;
+        public final String driveMode; // "fat32", "dvd", "hdd"
+        public final boolean cdrom;
+        public final boolean ro;
+
+        public LunSpec(int lun, String displayPath, String kernelPath, String driveMode, boolean ro) {
+            this.lun = lun;
+            this.displayPath = displayPath;
+            this.kernelPath = kernelPath;
+            this.driveMode = normalizeDriveMode(driveMode, false);
+            this.cdrom = "dvd".equals(this.driveMode);
+            this.ro = this.cdrom || "fat32".equals(this.driveMode) || ro;
+        }
+
+        public LunSpec(int lun, String displayPath, String kernelPath, boolean cdrom, boolean ro) {
+            this(lun, displayPath, kernelPath, cdrom ? "dvd" : "hdd", ro);
+        }
+    }
+
+    private static String normalizeDriveMode(String rawMode, boolean cdromFallback) {
+        if (rawMode != null) {
+            String m = rawMode.trim().toLowerCase(Locale.ROOT);
+            if ("fat32".equals(m) || "vfat".equals(m) || "vfat32".equals(m)) return "fat32";
+            if ("dvd".equals(m) || "cdrom".equals(m) || "cd".equals(m)) return "dvd";
+            if ("hdd".equals(m) || "disk".equals(m) || "usb".equals(m)) return "hdd";
+        }
+        return cdromFallback ? "dvd" : "hdd";
+    }
+
+    private static String normalizeUsbSpeed(String rawSpeed) {
+        if (rawSpeed != null) {
+            String s = rawSpeed.trim().toLowerCase(Locale.ROOT);
+            if ("ss".equals(s) || "usb3".equals(s) || "super".equals(s) || "super-speed".equals(s) || "super-speed-plus".equals(s)) {
+                return "ss";
+            }
+        }
+        return "hs";
+    }
+
+    private static String normalizeHidMode(String rawMode) {
+        if (rawMode == null || rawMode.trim().isEmpty()) return "ptp";
+        String m = rawMode.trim().toLowerCase(Locale.ROOT);
+        if ("mouse".equals(m) || "universal".equals(m) || "boot".equals(m)) return "mouse";
+        if ("apple".equals(m) || "magic".equals(m) || "mac".equals(m) || "trackpad2".equals(m)) return "apple";
+        if ("ptp".equals(m) || "precision".equals(m) || "win".equals(m) || "windows".equals(m)) return "ptp";
+        return "ptp";
+    }
+
+    public static void main(String[] args) {
+        String[] safeArgs = (args == null || args.length == 0) ? new String[]{"status"} : args;
+        String cmd = safeArgs[0].trim().toLowerCase(Locale.ROOT);
+        UsbCtl ctl = new UsbCtl();
+        if ("daemon".equals(cmd)) {
+            ctl.runDaemon();
+        } else {
+            int code = ctl.runCli(safeArgs);
+            System.exit(code);
+        }
+    }
+
+    // ==================== Initialization & Binder Watch ====================
+
+    private void initAndroidContext() {
+        if (Looper.getMainLooper() == null) {
+            Looper.prepareMainLooper();
+        }
+        try {
+            ActivityThread.initializeMainlineModules();
+        } catch (Throwable t) {
+            log("initializeMainlineModules note: " + t);
+        }
+        ActivityThread at = ActivityThread.systemMain();
+        mContext = at.getSystemContext();
+        mMainHandler = new Handler(Looper.getMainLooper());
+    }
+
+    private boolean acquireSingleInstanceLock() {
+        try {
+            File dir = new File(RUNTIME_DIR);
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(LOCK_PATH);
+            mLockStream = new FileOutputStream(f, true);
+            FileChannel ch = mLockStream.getChannel();
+            mDaemonLock = ch.tryLock();
+            return mDaemonLock != null;
+        } catch (Throwable t) {
+            log("Failed to acquire daemon lock: " + t);
+            return false;
+        }
+    }
+
+    private void registerSystemServerDeathWatch() {
+        mSystemServerPid = findSinglePidByName("system_server");
+        log("Tracking system_server PID=" + mSystemServerPid);
+        for (String svc : new String[]{"activity", "usb"}) {
+            try {
+                IBinder b = ServiceManager.getService(svc);
+                if (b != null) {
+                    final String svcName = svc;
+                    b.linkToDeath(() -> {
+                        log("Binder death detected on service '" + svcName + "'; exiting daemon (code 42) for supervisor restart");
+                        System.exit(42);
+                    }, 0);
+                }
+            } catch (Throwable t) {
+                log("linkToDeath(" + svc + ") note: " + t);
+            }
+        }
+    }
+
+    private void checkDeadSystem(Throwable t) {
+        Throwable cur = t;
+        while (cur != null) {
+            String cn = cur.getClass().getName();
+            if (cur instanceof DeadObjectException || cn.contains("DeadSystem") || cn.contains("DeadObject")) {
+                log("Fatal stale system_server Binder detected (" + cn + "); exiting daemon (code 42) for clean restart");
+                System.exit(42);
+            }
+            cur = cur.getCause();
+        }
+    }
+
+    // ==================== Daemon Mode ====================
+
+    private void runDaemon() {
+        if (!acquireSingleInstanceLock()) {
+            System.err.println("GhostPort daemon already running.");
+            System.exit(0);
+            return;
+        }
+        initAndroidContext();
+        log("=== GhostPort v" + VERSION + " daemon starting (PID=" + getMyPid() + ") ===");
+        registerSystemServerDeathWatch();
+
+        initMassStorageNodes();
+        loadDirsConfig();
+        ensureDefaultImageDir();
+        initRpcTokenAndServer();
+
+        String initState = readTrim("/sys/class/android_usb/android0/state");
+        String initUdc = readTrim(GADGET_DIR + "/UDC");
+        if ("CONFIGURED".equals(initState) && !initUdc.isEmpty() && SystemClock.elapsedRealtime() > 90_000L) {
+            mDialogShownForSession = true;
+            mUsbConnected = true;
+            mUsbConfigured = true;
+        }
+
+        mWorker.execute(() -> {
+            // Clean any orphaned ghostport-engine from previous daemon crash if FFS isn't linked
+            if (!isFfsStorageLinked()) {
+                stopFfsStorageEngine(true);
+            }
+            if (!isFfsHidLinked()) {
+                stopFfsHidEngine(true);
+            }
+            List<LunSpec> existing = readKernelActiveLuns();
+            if (!existing.isEmpty()) {
+                log("Startup detected active LUNs: " + existing.size());
+                mActiveLuns = existing;
+                mVirtualDriveActive = true;
+                mActiveEngine = "kernel_msc";
+                if (!isStorageFunctionLinked() || readTrim(GADGET_DIR + "/UDC").isEmpty()) {
+                    mountLunsInternal(existing, "pure", false, "kernel", "hs", false);
+                }
+            } else {
+                resumeGadgetHal();
+                recoverBrokenAndroidGadgetIfNeeded("startup");
+            }
+        });
+
+        setupLunObserver();
+        registerSystemReceivers();
+        schedulePeriodicWatchdog();
+
+        Looper.loop();
+    }
+
+    private void ensureDefaultImageDir() {
+        try {
+            File d = new File("/data/media/0/GhostPort");
+            if (!d.exists()) {
+                d.mkdirs();
+                execQuiet("/system/bin/chown", "media_rw:media_rw", d.getAbsolutePath());
+                execQuiet("/system/bin/chmod", "0775", d.getAbsolutePath());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void initMassStorageNodes() {
+        try {
+            new File(LUN0_DIR).mkdirs();
+            writeSilent(LUN0_DIR + "/removable", "1");
+            writeSilent(MSC_FUNC_DIR + "/stall", "0");
+            execQuiet("/system/bin/chown", "-R", "root:system", MSC_FUNC_DIR);
+            execQuiet("/system/bin/chmod", "0770", MSC_FUNC_DIR);
+            execQuiet("/system/bin/chmod", "0775", LUN0_DIR);
+            for (String n : new String[]{"file", "cdrom", "ro", "removable", "nofua"}) {
+                File f = new File(LUN0_DIR, n);
+                if (f.exists()) {
+                    execQuiet("/system/bin/chmod", "0660", f.getAbsolutePath());
+                }
+            }
+        } catch (Throwable t) {
+            log("initMassStorageNodes error: " + t);
+        }
+    }
+
+    // ==================== Authenticated Loopback RPC Server ====================
+
+    private void initRpcTokenAndServer() {
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : raw) {
+            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        mRpcToken = sb.toString();
+
+        try {
+            File f = new File(ROOT_TOKEN_PATH);
+            File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            Files.write(f.toPath(), mRpcToken.getBytes(StandardCharsets.UTF_8));
+            execQuiet("/system/bin/chmod", "0600", ROOT_TOKEN_PATH);
+        } catch (Throwable t) {
+            log("Failed to write root RPC token: " + t);
+        }
+
+        syncAppTokenIfNeeded(true);
+
+        Thread serverThread = new Thread(this::runRpcAcceptLoop, "GhostPortRpcAccept");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        Thread hidStreamThread = new Thread(this::runHidStreamAcceptLoop, "GhostPortHidStreamAccept");
+        hidStreamThread.setDaemon(true);
+        hidStreamThread.start();
+    }
+
+    private void runHidStreamAcceptLoop() {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            try {
+                ServerSocket ss = new ServerSocket(HID_STREAM_PORT, 4, InetAddress.getByName("127.0.0.1"));
+                ss.setReuseAddress(true);
+                log("HID low-latency binary stream listening on 127.0.0.1:" + HID_STREAM_PORT);
+                while (!ss.isClosed()) {
+                    final Socket client = ss.accept();
+                    Thread t = new Thread(() -> handleHidStreamClient(client), "GhostPortHidStream");
+                    t.setDaemon(true);
+                    t.start();
+                }
+                return;
+            } catch (Throwable t) {
+                log("HID stream bind attempt " + attempt + " error: " + t);
+                sleepQuiet(800L);
+            }
+        }
+    }
+
+    private void handleHidStreamClient(Socket sock) {
+        int lastButtons = 0;
+        try (Socket s = sock) {
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(3000);
+            InputStream in = new BufferedInputStream(s.getInputStream(), 256);
+            OutputStream out = s.getOutputStream();
+
+            String tokenLine = readHttpLine(in);
+            if (tokenLine == null || mRpcToken.isEmpty() || !MessageDigest.isEqual(
+                    mRpcToken.getBytes(StandardCharsets.UTF_8),
+                    tokenLine.trim().getBytes(StandardCharsets.UTF_8))) {
+                out.write("ERR\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
+            out.write("OK\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            s.setSoTimeout(0);
+
+            byte[] pkt = new byte[4];
+            while (true) {
+                int off = 0;
+                while (off < 4) {
+                    int n = in.read(pkt, off, 4 - off);
+                    if (n < 0) return;
+                    off += n;
+                }
+                pkt[0] = (byte) (pkt[0] & 0x07);
+                lastButtons = pkt[0] & 0x07;
+                try {
+                    mHid.writeRawMouse4(pkt);
+                } catch (IOException ignored) {
+                    // HID might not be enabled yet; keep socket open
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (lastButtons != 0) {
+                try { mHid.writeRawMouse4(new byte[]{0, 0, 0, 0}); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void syncAppTokenIfNeeded(boolean force) {
+        try {
+            File appDir = new File(APP_DATA_DIR);
+            if (!appDir.isDirectory()) {
+                mSyncedAppUid = -1;
+                return;
+            }
+            int uid = getFileOwnerUid(APP_DATA_DIR);
+            if (uid < 10000) return;
+            File tokenFile = new File(APP_TOKEN_PATH);
+            if (!force && uid == mSyncedAppUid && tokenFile.exists() && mRpcToken.equals(readTrim(APP_TOKEN_PATH))) {
+                return;
+            }
+            File filesDir = new File(APP_DATA_DIR + "/files");
+            if (!filesDir.exists()) {
+                filesDir.mkdirs();
+                execQuiet("/system/bin/chown", uid + ":" + uid, filesDir.getAbsolutePath());
+                execQuiet("/system/bin/chmod", "0771", filesDir.getAbsolutePath());
+                execQuiet("/system/bin/restorecon", filesDir.getAbsolutePath());
+            }
+            Files.write(tokenFile.toPath(), mRpcToken.getBytes(StandardCharsets.UTF_8));
+            execQuiet("/system/bin/chown", uid + ":" + uid, APP_TOKEN_PATH);
+            execQuiet("/system/bin/chmod", "0600", APP_TOKEN_PATH);
+            execQuiet("/system/bin/restorecon", APP_TOKEN_PATH);
+            mSyncedAppUid = uid;
+            log("Synced RPC token to " + APP_PKG + " (uid=" + uid + ")");
+        } catch (Throwable t) {
+            log("syncAppTokenIfNeeded note: " + t);
+        }
+    }
+
+    private void runRpcAcceptLoop() {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            try {
+                ServerSocket ss = new ServerSocket(RPC_PORT, 16, InetAddress.getByName("127.0.0.1"));
+                ss.setReuseAddress(true);
+                mRpcServer = ss;
+                log("RPC server listening on 127.0.0.1:" + RPC_PORT);
+                while (!ss.isClosed()) {
+                    final Socket client = ss.accept();
+                    mRpcPool.execute(() -> handleRpcClient(client));
+                }
+                return;
+            } catch (Throwable t) {
+                log("RPC server bind attempt " + attempt + " error: " + t);
+                sleepQuiet(800L);
+            }
+        }
+    }
+
+    private void handleRpcClient(Socket sock) {
+        try (Socket s = sock) {
+            s.setSoTimeout(15000);
+            InputStream in = new BufferedInputStream(s.getInputStream());
+            OutputStream out = new BufferedOutputStream(s.getOutputStream());
+
+            String reqLine = readHttpLine(in);
+            if (reqLine == null || reqLine.isEmpty()) return;
+            String[] parts = reqLine.split(" ");
+            if (parts.length < 2) {
+                sendHttpJson(out, 400, errorJson("Malformed request"));
+                return;
+            }
+            String method = parts[0].trim().toUpperCase(Locale.ROOT);
+            String fullPath = parts[1].trim();
+            int qIdx = fullPath.indexOf('?');
+            String path = (qIdx >= 0) ? fullPath.substring(0, qIdx) : fullPath;
+
+            Map<String, String> headers = new LinkedHashMap<>();
+            String line;
+            while ((line = readHttpLine(in)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) {
+                    headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
+                            line.substring(colon + 1).trim());
+                }
+            }
+
+            String provided = headers.get("x-ghostport-token");
+            if (provided == null || provided.isEmpty()) {
+                provided = headers.getOrDefault("x-usbdeck-token", "");
+            }
+            if (mRpcToken.isEmpty() || !MessageDigest.isEqual(
+                    mRpcToken.getBytes(StandardCharsets.UTF_8),
+                    provided.getBytes(StandardCharsets.UTF_8))) {
+                sendHttpJson(out, 403, errorJson("Unauthorized"));
+                return;
+            }
+
+            int contentLen = 0;
+            if (headers.containsKey("content-length")) {
+                try { contentLen = Integer.parseInt(headers.get("content-length")); } catch (Exception ignored) {}
+            }
+            if (contentLen < 0 || contentLen > 1024 * 1024) {
+                sendHttpJson(out, 413, errorJson("Payload too large"));
+                return;
+            }
+            String body = "";
+            if (contentLen > 0) {
+                byte[] buf = new byte[contentLen];
+                int off = 0;
+                while (off < contentLen) {
+                    int n = in.read(buf, off, contentLen - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+                body = new String(buf, 0, off, StandardCharsets.UTF_8);
+            }
+
+            Map<String, Object> resp = dispatchRpc(method, path, body);
+            int code = JsonUtil.bool(resp, "ok", true) ? 200 : JsonUtil.numInt(resp, "http_status", 400);
+            resp.remove("http_status");
+            sendHttpJson(out, code, JsonUtil.stringify(resp));
+        } catch (Throwable t) {
+            log("handleRpcClient error: " + t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> dispatchRpc(String method, String path, String body) {
+        try {
+            if ("GET".equals(method) && "/api/status".equals(path)) {
+                Map<String, Object> m = buildStatusMap();
+                m.put("ok", true);
+                return m;
+            }
+            if ("GET".equals(method) && "/api/logs".equals(path)) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("ok", true);
+                m.put("lines", readTailLines(LOG_PATH, 120));
+                return m;
+            }
+            if ("POST".equals(method) && "/api/mode".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String mode = JsonUtil.str(req, "mode", "").trim().toLowerCase(Locale.ROOT);
+                if ("none".equals(mode)) mode = "charging";
+                if (!Arrays.asList("charging", "mtp", "ptp", "rndis", "ncm").contains(mode)) {
+                    return errorMap("Unsupported mode: " + mode, 400);
+                }
+                switchAndroidModeDirect(mode);
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("message", "Switched to " + mode);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/mount".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String strategy = JsonUtil.str(req, "strategy", "pure").trim().toLowerCase(Locale.ROOT);
+                if (!"composite".equals(strategy)) strategy = "pure";
+                String usbSpeed = normalizeUsbSpeed(JsonUtil.str(req, "usb_speed", "hs"));
+                String engine = JsonUtil.str(req, "engine", "auto").trim().toLowerCase(Locale.ROOT);
+                if ("dvd".equals(engine) || "ffs_dvd".equals(engine) || "go".equals(engine) || "go_v5".equals(engine) || "ghostport_go".equals(engine)) {
+                    engine = "ghostport_go";
+                } else if (!"kernel".equals(engine)) {
+                    engine = "auto";
+                }
+
+                Object lunsObj = req.get("luns");
+                List<LunSpec> specs = new ArrayList<>();
+                if (lunsObj instanceof List) {
+                    for (Object item : (List<?>) lunsObj) {
+                        if (!(item instanceof Map)) continue;
+                        Map<String, Object> lm = (Map<String, Object>) item;
+                        int lun = JsonUtil.numInt(lm, "lun", specs.size());
+                        String rawPath = JsonUtil.str(lm, "path", "").trim();
+                        String dm = resolveRequestedDriveMode(lm, rawPath);
+                        boolean ro = JsonUtil.bool(lm, "ro", !"hdd".equals(dm));
+                        specs.add(validateLunSpec(lun, rawPath, dm, ro));
+                    }
+                } else {
+                    String rawPath = JsonUtil.str(req, "path", "").trim();
+                    int lun = JsonUtil.numInt(req, "lun", 0);
+                    String dm = resolveRequestedDriveMode(req, rawPath);
+                    boolean ro = JsonUtil.bool(req, "ro", !"hdd".equals(dm));
+                    boolean append = JsonUtil.bool(req, "append", false);
+                    LunSpec one = validateLunSpec(lun, rawPath, dm, ro);
+                    if (append && mVirtualDriveActive) {
+                        for (LunSpec ex : mActiveLuns) {
+                            if (ex.lun != one.lun) specs.add(ex);
+                        }
+                    }
+                    specs.add(one);
+                }
+                if (specs.isEmpty()) {
+                    return errorMap("No valid LUN images provided", 400);
+                }
+                specs.sort(Comparator.comparingInt(a -> a.lun));
+                mountLunsInternal(specs, strategy, true, engine, usbSpeed, false);
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                String modeLabel = describeDriveModeZh(specs.get(0).driveMode);
+                String spdLabel = "ss".equals(mUsbSpeed) ? "USB 3.0" : "USB 2.0 兼容";
+                String engLabel = "ghostport_go".equals(mActiveEngine) ? "GhostPort Go" : "Kernel MSC";
+                res.put("message", "已挂载 " + specs.size() + " 个驱动器 [" + modeLabel + " · " + spdLabel + " · " + engLabel + "]");
+                return res;
+            }
+            if ("POST".equals(method) && "/api/unmount".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                int lun = JsonUtil.numInt(req, "lun", -1);
+                unmountLunInternal(lun);
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("message", lun < 0 ? "已弹出所有虚拟驱动器" : ("已弹出 LUN " + lun));
+                return res;
+            }
+            if ("GET".equals(method) && "/api/dirs".equals(path)) {
+                Map<String, Object> res = buildDirsConfigMap();
+                res.put("ok", true);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/dirs".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                Map<String, Object> res = updateDirsConfig(req);
+                res.put("ok", true);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/dirs/browse".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String browsePath = JsonUtil.str(req, "path", "/sdcard").trim();
+                Map<String, Object> res = browseDirectory(browsePath);
+                res.put("ok", true);
+                return res;
+            }
+            if (("GET".equals(method) || "POST".equals(method)) && "/api/images/list".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                List<String> extraDirs = new ArrayList<>();
+                Object dirsObj = req.get("dirs");
+                if (dirsObj instanceof List) {
+                    for (Object o : (List<?>) dirsObj) {
+                        if (o != null) extraDirs.add(String.valueOf(o));
+                    }
+                }
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                res.put("images", scanDiskImages(extraDirs));
+                synchronized (mDirsLock) {
+                    res.put("dirs", new ArrayList<>(mImageDirs));
+                    res.put("default_dir", mDefaultImageDir);
+                    res.put("recursive", mScanRecursive);
+                }
+                return res;
+            }
+            if ("POST".equals(method) && "/api/images/create".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String rawPath = JsonUtil.str(req, "path", "").trim();
+                long sizeMb = JsonUtil.numLong(req, "size_mb", 64L);
+                String fs = JsonUtil.str(req, "fs", "fat32").trim().toLowerCase(Locale.ROOT);
+                String label = JsonUtil.str(req, "label", "GHOSTPORT").trim();
+                Map<String, Object> created = createDiskImage(rawPath, sizeMb, fs, label);
+                created.put("ok", true);
+                return created;
+            }
+            if ("POST".equals(method) && "/api/images/delete".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String rawPath = JsonUtil.str(req, "path", "").trim();
+                deleteDiskImage(rawPath);
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                res.put("deleted", rawPath);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/charge".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                boolean suspend = JsonUtil.bool(req, "suspend", false);
+                setChargeSuspended(suspend);
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("message", suspend ? "Charging suspended" : "Charging enabled");
+                return res;
+            }
+            if ("POST".equals(method) && "/api/popup".equals(path)) {
+                launchUsbChooserActivity();
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                res.put("message", "Launched HyperOS USB options dialog");
+                return res;
+            }
+            if ("POST".equals(method) && "/api/heal".equals(path)) {
+                String action = recoverBrokenAndroidGadgetIfNeeded("rpc_heal");
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("message", action);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/hid/enable".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                boolean enable = JsonUtil.bool(req, "enable", true);
+                String mode = normalizeHidMode(JsonUtil.str(req, "mode", "ptp"));
+                boolean composite = JsonUtil.bool(req, "composite", false);
+                setHidEnabledInternal(enable, mode, composite);
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                String msg;
+                if (!enable) {
+                    msg = "USB HID 已关闭";
+                } else if ("apple".equals(mode)) {
+                    msg = "Apple Magic Trackpad 2 + 键盘已启用";
+                } else if ("ptp".equals(mode)) {
+                    msg = "Windows 精确触控板 + 键盘已启用";
+                } else {
+                    msg = "USB 通用键鼠已启用";
+                }
+                res.put("message", msg);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/hid/key".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String key = JsonUtil.str(req, "key", "");
+                int holdMs = JsonUtil.numInt(req, "hold_ms", 0);
+                List<String> mods = new ArrayList<>();
+                Object mo = req.get("mods");
+                if (mo instanceof List) {
+                    for (Object o : (List<?>) mo) {
+                        if (o != null) mods.add(String.valueOf(o));
+                    }
+                }
+                mHid.sendKeyCombo(key, mods, holdMs);
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                res.put("key", key);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/hid/type".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String text = JsonUtil.str(req, "text", "");
+                int delayMs = JsonUtil.numInt(req, "delay_ms", 10);
+                int count = mHid.typeText(text, delayMs);
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                res.put("typed", count);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/hid/mouse".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                int dx = JsonUtil.numInt(req, "dx", 0);
+                int dy = JsonUtil.numInt(req, "dy", 0);
+                int wheel = JsonUtil.numInt(req, "wheel", 0);
+                int buttons = JsonUtil.numInt(req, "buttons", 0);
+                String click = JsonUtil.str(req, "click", "none");
+                if (mHidActive && ("ptp".equals(mHidMode) || "apple".equals(mHidMode))) {
+                    sendMouseViaTouchEngine(dx, dy, wheel, buttons, click);
+                } else {
+                    mHid.sendMouse(dx, dy, wheel, buttons, click);
+                }
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                return res;
+            }
+            return errorMap("Unknown endpoint: " + method + " " + path, 404);
+        } catch (IllegalArgumentException iae) {
+            return errorMap(iae.getMessage(), 400);
+        } catch (Throwable t) {
+            log("dispatchRpc(" + method + " " + path + ") error: " + t);
+            checkDeadSystem(t);
+            return errorMap(t.getMessage() != null ? t.getMessage() : t.toString(), 500);
+        }
+    }
+
+    private static Map<String, Object> errorMap(String msg, int status) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ok", false);
+        m.put("error", msg);
+        m.put("http_status", status);
+        return m;
+    }
+
+    private static String errorJson(String msg) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ok", false);
+        m.put("error", msg);
+        return JsonUtil.stringify(m);
+    }
+
+    private static String readHttpLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+        int b;
+        boolean any = false;
+        while ((b = in.read()) != -1) {
+            any = true;
+            if (b == '\n') break;
+            if (b != '\r') baos.write(b);
+            if (baos.size() > 8192) break;
+        }
+        if (!any) return null;
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void sendHttpJson(OutputStream out, int status, String json) throws IOException {
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        String reason = (status == 200) ? "OK" : (status == 403) ? "Forbidden" : (status == 404) ? "Not Found" : "Error";
+        String hdr = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+        out.write(body);
+        out.flush();
+    }
+
+    // ==================== Passive FileObserver (Legacy Compat) & Receivers ====================
+
+    private void setupLunObserver() {
+        int mask = FileObserver.MODIFY | FileObserver.CLOSE_WRITE | FileObserver.ATTRIB | FileObserver.CREATE;
+        mLunObserver = new FileObserver(LUN0_DIR, mask) {
+            @Override
+            public void onEvent(int event, String path) {
+                if (mTransitioning || mManagedByRpc) return;
+                if (path == null || "file".equals(path) || "cdrom".equals(path) || "ro".equals(path)) {
+                    mMainHandler.removeCallbacks(mDebouncedLunCheck);
+                    mMainHandler.postDelayed(mDebouncedLunCheck, 150L);
+                }
+            }
+        };
+        mLunObserver.startWatching();
+    }
+
+    private void evaluateExternalLunState() {
+        synchronized (mUsbLock) {
+            if (mTransitioning || mManagedByRpc) return;
+            String img = readTrim(LUN0_DIR + "/file");
+            if (!img.isEmpty()) {
+                boolean cdrom = "1".equals(readTrim(LUN0_DIR + "/cdrom"));
+                boolean ro = "1".equals(readTrim(LUN0_DIR + "/ro"));
+                if (mVirtualDriveActive && mActiveLuns.size() == 1
+                        && img.equals(mActiveLuns.get(0).kernelPath)
+                        && cdrom == mActiveLuns.get(0).cdrom
+                        && ro == mActiveLuns.get(0).ro
+                        && !readTrim(GADGET_DIR + "/UDC").isEmpty()
+                        && isMassStorageLinked()) {
+                    return;
+                }
+                List<LunSpec> one = Collections.singletonList(new LunSpec(0, toDisplayPath(img), img, cdrom, ro));
+                mountLunsInternal(one, "pure", false, "kernel", "hs", false);
+            } else if (mVirtualDriveActive) {
+                sleepQuiet(450L);
+                String recheck = readTrim(LUN0_DIR + "/file");
+                if (!recheck.isEmpty()) {
+                    boolean cdrom = "1".equals(readTrim(LUN0_DIR + "/cdrom"));
+                    boolean ro = "1".equals(readTrim(LUN0_DIR + "/ro"));
+                    mountLunsInternal(Collections.singletonList(new LunSpec(0, toDisplayPath(recheck), recheck, cdrom, ro)), "pure", false, "kernel", "hs", false);
+                } else {
+                    exitVirtualDrivesInternal();
+                }
+            }
+        }
+    }
+
+    private void registerSystemReceivers() {
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || intent.getAction() == null) return;
+                String action = intent.getAction();
+                if ("android.hardware.usb.action.USB_STATE".equals(action)) {
+                    boolean connected = intent.getBooleanExtra("connected", false);
+                    boolean configured = intent.getBooleanExtra("configured", false);
+                    mUsbConnected = connected;
+                    mUsbConfigured = configured;
+                    if (connected && configured) {
+                        mPhysDisconnectTicks = 0;
+                        maybeTriggerUsbPopup("USB_STATE");
+                    }
+                } else if ("android.intent.action.USER_PRESENT".equals(action)) {
+                    if (mPendingPopupOnUnlock && !mVirtualDriveActive && !mHidActive && !mTransitioning
+                            && mUsbConnected && mUsbConfigured) {
+                        mPendingPopupOnUnlock = false;
+                        mMainHandler.removeCallbacks(mDelayedPopupLaunch);
+                        mMainHandler.postDelayed(mDelayedPopupLaunch, 250L);
+                    }
+                } else if ("android.intent.action.ACTION_POWER_DISCONNECTED".equals(action)
+                        || "android.hardware.usb.action.USB_PORT_CHANGED".equals(action)) {
+                    if (!isPhysicalDeviceCableConnected() && !mVirtualDriveActive && !mHidActive && !mTransitioning) {
+                        mPhysDisconnectTicks = Math.max(mPhysDisconnectTicks, 2);
+                    }
+                }
+            }
+        };
+
+        IntentFilter filter = new IntentFilter();
+        filter.addAction("android.hardware.usb.action.USB_STATE");
+        filter.addAction("android.hardware.usb.action.USB_PORT_CHANGED");
+        filter.addAction("android.intent.action.ACTION_POWER_DISCONNECTED");
+        filter.addAction("android.intent.action.USER_PRESENT");
+        try {
+            Object userAll = UserHandle.class.getMethod("of", int.class).invoke(null, -1);
+            Method m = Context.class.getMethod("registerReceiverAsUser",
+                    BroadcastReceiver.class, UserHandle.class, IntentFilter.class,
+                    String.class, Handler.class, int.class);
+            m.invoke(mContext, receiver, userAll, filter, null, mMainHandler, Context.RECEIVER_EXPORTED);
+        } catch (Throwable t) {
+            log("registerReceiverAsUser fallback: " + t);
+            mContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+        }
+    }
+
+    private void maybeTriggerUsbPopup(String reason) {
+        if (mVirtualDriveActive || mHidActive || mTransitioning) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now < mSuppressPopupUntil) return;
+        if (mDialogShownForSession) return;
+
+        String dataRole = readTrim("/sys/class/typec/port0/data_role");
+        if (!dataRole.isEmpty() && !dataRole.contains("[device]")) return;
+
+        mDialogShownForSession = true;
+        log("New PC USB connection configured (reason=" + reason + "); scheduling USB options dialog");
+        mMainHandler.removeCallbacks(mDelayedPopupLaunch);
+        if (isScreenUnlocked()) {
+            mMainHandler.postDelayed(mDelayedPopupLaunch, 280L);
+        } else {
+            mPendingPopupOnUnlock = true;
+            log("Screen locked/off; will show USB options dialog upon unlock");
+        }
+    }
+
+    private void schedulePeriodicWatchdog() {
+        Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    onWatchdogTick();
+                } catch (Throwable t) {
+                    log("Watchdog tick error: " + t);
+                    checkDeadSystem(t);
+                } finally {
+                    mMainHandler.postDelayed(this, 350L);
+                }
+            }
+        };
+        mMainHandler.postDelayed(tick, 500L);
+    }
+
+    private void onWatchdogTick() {
+        mWatchdogCounter++;
+
+        // 0. Every ~3.5s verify system_server hasn't soft-restarted & keep App token synced
+        if (mWatchdogCounter % 10 == 0) {
+            int curSs = findSinglePidByName("system_server");
+            if (mSystemServerPid > 0 && curSs > 0 && curSs != mSystemServerPid) {
+                log("system_server PID changed (" + mSystemServerPid + " -> " + curSs + "); restarting daemon");
+                System.exit(42);
+            }
+            syncAppTokenIfNeeded(false);
+        }
+
+        String curUdc = readTrim(GADGET_DIR + "/UDC");
+
+        // 1. Check external DriveDroid transitions or empty UDC self-heal
+        if (!mTransitioning) {
+            if (!mManagedByRpc) {
+                String curImg = readTrim(LUN0_DIR + "/file");
+                if (!curImg.isEmpty() && (!mVirtualDriveActive || curUdc.isEmpty() || !isMassStorageLinked())) {
+                    mWorker.execute(this::evaluateExternalLunState);
+                } else if (curImg.isEmpty() && mVirtualDriveActive) {
+                    mWorker.execute(this::evaluateExternalLunState);
+                }
+            }
+
+            if (!mVirtualDriveActive && !mHidActive) {
+                if (curUdc.isEmpty()) {
+                    mEmptyUdcTicks++;
+                    long now = SystemClock.elapsedRealtime();
+                    if (mEmptyUdcTicks >= 4 && (now - mLastSelfHealAt) > 8000L) {
+                        mEmptyUdcTicks = 0;
+                        mLastSelfHealAt = now;
+                        mWorker.execute(() -> recoverBrokenAndroidGadgetIfNeeded("watchdog_empty_udc"));
+                    }
+                } else {
+                    mEmptyUdcTicks = 0;
+                }
+            }
+        }
+
+        // 2. Track physical cable disconnect to reset popup latch cleanly
+        if (!mVirtualDriveActive && !mHidActive && !mTransitioning && SystemClock.elapsedRealtime() >= mSuppressPopupUntil) {
+            if (!isPhysicalDeviceCableConnected()) {
+                mPhysDisconnectTicks++;
+                if (mPhysDisconnectTicks >= 4 && (mDialogShownForSession || mPendingPopupOnUnlock)) {
+                    log("Physical USB cable disconnected; resetting USB dialog session latch");
+                    mDialogShownForSession = false;
+                    mPendingPopupOnUnlock = false;
+                    mUsbConnected = false;
+                    mUsbConfigured = false;
+                }
+            } else {
+                mPhysDisconnectTicks = 0;
+                if (!mDialogShownForSession) {
+                    String kState = readTrim("/sys/class/android_usb/android0/state");
+                    if ("CONFIGURED".equals(kState) && !curUdc.isEmpty()) {
+                        mUsbConnected = true;
+                        mUsbConfigured = true;
+                        maybeTriggerUsbPopup("sysfs_configured");
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== Multi-LUN Virtual Drive Controller ====================
+
+    private static String describeDriveModeZh(String mode) {
+        if ("fat32".equals(mode)) return "虚拟 FAT32 启动盘";
+        if ("dvd".equals(mode)) return "DVD-ROM 光驱";
+        return "USB 磁盘";
+    }
+
+    private String resolveRequestedDriveMode(Map<String, Object> req, String rawPath) {
+        String explicit = JsonUtil.str(req, "drive_mode", "").trim().toLowerCase(Locale.ROOT);
+        if (!explicit.isEmpty() && !"auto".equals(explicit)) {
+            return normalizeDriveMode(explicit, false);
+        }
+        if (req.containsKey("cdrom")) {
+            return JsonUtil.bool(req, "cdrom", false) ? "dvd" : "hdd";
+        }
+        // Smart auto-detection: pure optical ISO (no MBR) -> zero-copy Virtual FAT32 USB-HDD;
+        // Hybrid ISO (with MBR) or raw disk image -> USB-HDD.
+        if (rawPath != null && !rawPath.isEmpty()) {
+            File f = new File(toKernelPath(rawPath));
+            if (f.isFile()) {
+                boolean[] sig = probeImageSignature(f);
+                boolean hasMbr = sig[0];
+                boolean isOptical = sig[1];
+                if (isOptical && !hasMbr) return "fat32";
+                return "hdd";
+            }
+        }
+        return rawPath != null && rawPath.toLowerCase(Locale.ROOT).endsWith(".iso") ? "fat32" : "hdd";
+    }
+
+    private LunSpec validateLunSpec(int lun, String rawPath, String driveMode, boolean ro) {
+        if (lun < 0 || lun >= MAX_LUNS) {
+            throw new IllegalArgumentException("LUN index must be 0.." + (MAX_LUNS - 1));
+        }
+        if (rawPath == null || rawPath.isEmpty()) {
+            throw new IllegalArgumentException("Image path is empty");
+        }
+        String kernelPath = toKernelPath(rawPath);
+        File f = new File(kernelPath);
+        String canonical;
+        try {
+            canonical = f.getCanonicalPath();
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Invalid path: " + rawPath);
+        }
+        if (!isAllowedImagePath(canonical)) {
+            throw new IllegalArgumentException("Path outside allowed storage directories: " + rawPath);
+        }
+        if (!f.exists() || !f.isFile()) {
+            throw new IllegalArgumentException("Image file not found: " + rawPath);
+        }
+        if (f.length() < 512L) {
+            throw new IllegalArgumentException("Image file too small (< 512 bytes): " + rawPath);
+        }
+        String normMode = normalizeDriveMode(driveMode, false);
+        boolean effRo = "dvd".equals(normMode) || "fat32".equals(normMode) || ro;
+        return new LunSpec(lun, toDisplayPath(canonical), canonical, normMode, effRo);
+    }
+
+    private boolean shouldUseGoEngine(List<LunSpec> specs, String requestedEngine) {
+        boolean binReady = new File(ENGINE_BIN).canExecute();
+        boolean needsFat32 = false;
+        for (LunSpec sp : specs) {
+            if ("fat32".equals(sp.driveMode)) {
+                needsFat32 = true;
+                break;
+            }
+        }
+        if ("kernel".equals(requestedEngine)) {
+            if (needsFat32) {
+                throw new IllegalArgumentException("虚拟 FAT32 启动盘模式必须使用 GhostPort Go 引擎，无法降级到内核 mass_storage");
+            }
+            return false;
+        }
+        if ("ghostport_go".equals(requestedEngine) || "go_v5".equals(requestedEngine) || "ffs_dvd".equals(requestedEngine) || needsFat32) {
+            if (!binReady) {
+                throw new IllegalStateException("GhostPort Go 引擎二进制缺失或无执行权限: " + ENGINE_BIN);
+            }
+            return true;
+        }
+        // Unified Default ("auto"): ALWAYS route ALL virtual drives (fat32, dvd, hdd)
+        // through our Go userspace FunctionFS engine whenever present, guaranteeing ancient BIOS
+        // hardening rules and avoiding kernel f_mass_storage bugs.
+        return binReady;
+    }
+
+    private static String extractConciseEngineError(String rawLog) {
+        if (rawLog == null || rawLog.trim().isEmpty()) return "未知错误";
+        String[] lines = rawLog.trim().split("\n");
+        String last = lines[lines.length - 1].trim();
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String l = lines[i].trim();
+            if (l.contains("FATAL:") || l.contains("ERROR:")) {
+                last = l;
+                break;
+            }
+        }
+        if (last.contains("4 GiB FAT32 limit")) {
+            return "该 ISO 内包含大于 4 GB 的单个文件（超出 FAT32 上限），请改选「DVD-ROM 光驱」模式挂载";
+        }
+        if (last.contains("neither UDF") || last.contains("ISO9660")) {
+            return "无法解析为 UDF/ISO9660 光盘文件系统，请改选「USB 磁盘」模式挂载";
+        }
+        int fatalIdx = last.indexOf("FATAL:");
+        if (fatalIdx >= 0) {
+            return last.substring(fatalIdx + 6).trim();
+        }
+        return last;
+    }
+
+    private static boolean isPathMounted(String mountPoint) {
+        String mounts = readTrim("/proc/mounts");
+        for (String line : mounts.split("\n")) {
+            String[] cols = line.split(" ");
+            if (cols.length >= 2 && mountPoint.equals(cols[1])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void startFfsStorageEngine(List<LunSpec> specs) {
+        stopFfsStorageEngine(false);
+        try {
+            File funcDir = new File(FFS_STORAGE_FUNC_DIR);
+            if (!funcDir.isDirectory() && !funcDir.mkdirs()) {
+                throw new IOException("Failed to mkdir " + FFS_STORAGE_FUNC_DIR);
+            }
+            File mntDir = new File(FFS_STORAGE_MNT_DIR);
+            if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
+                throw new IOException("Failed to mkdir " + FFS_STORAGE_MNT_DIR);
+            }
+            if (!isPathMounted(FFS_STORAGE_MNT_DIR)) {
+                CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", "ghostport", FFS_STORAGE_MNT_DIR);
+                if (mr.code != 0) {
+                    throw new IOException("mount functionfs ghostport failed: " + mr.out);
+                }
+            }
+            deletePathSilent(STORAGE_READY_PATH);
+
+            List<String> cmd = new ArrayList<>();
+            cmd.add(ENGINE_BIN);
+            cmd.add("--ffs");
+            cmd.add(FFS_STORAGE_MNT_DIR);
+            cmd.add("--ready-file");
+            cmd.add(STORAGE_READY_PATH);
+            for (LunSpec sp : specs) {
+                String mode;
+                if ("fat32".equals(sp.driveMode)) mode = "fat32";
+                else if ("dvd".equals(sp.driveMode)) mode = "dvd";
+                else mode = "disk";
+                String rw = sp.ro ? "ro" : "rw";
+                cmd.add("--lun");
+                cmd.add(sp.lun + ":" + mode + ":" + rw + ":" + sp.kernelPath);
+            }
+
+            File logFile = new File(STORAGE_LOG_PATH);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            // CRITICAL: Disable Go 1.14+ async preemption (SIGURG) so Linux FunctionFS
+            // ffs_epfile_io(wait_for_completion_interruptible) never aborts/dequeues in-flight
+            // USB transfers mid-packet!
+            pb.environment().put("GODEBUG", "asyncpreemptoff=1");
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(logFile);
+            mFfsStorageProc = pb.start();
+
+            long deadline = SystemClock.elapsedRealtime() + 5000L;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (new File(STORAGE_READY_PATH).exists()) {
+                    log("ghostport-engine storage ready (LUNs=" + specs.size() + ")");
+                    return;
+                }
+                if (!mFfsStorageProc.isAlive()) {
+                    String errOut = readTrim(STORAGE_LOG_PATH);
+                    throw new IOException(extractConciseEngineError(errOut));
+                }
+                sleepQuiet(40L);
+            }
+            String errOut = readTrim(STORAGE_LOG_PATH);
+            stopFfsStorageEngine(false);
+            throw new IOException("GhostPort 存储引擎启动超时: " + extractConciseEngineError(errOut));
+        } catch (IOException e) {
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
+    private void stopFfsStorageEngine(boolean unmountFs) {
+        try {
+            if (mFfsStorageProc != null) {
+                mFfsStorageProc.destroy();
+                try {
+                    if (!mFfsStorageProc.waitFor(700L, TimeUnit.MILLISECONDS)) {
+                        mFfsStorageProc.destroyForcibly();
+                        mFfsStorageProc.waitFor(300L, TimeUnit.MILLISECONDS);
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                mFfsStorageProc = null;
+            }
+            for (int pid : findEnginePids(false)) {
+                if (!sendPosixSignal(pid, "SIGTERM")) {
+                    execQuiet("/system/bin/kill", "-TERM", String.valueOf(pid));
+                }
+            }
+            if (!findEnginePids(false).isEmpty()) {
+                sleepQuiet(250L);
+                for (int pid : findEnginePids(false)) {
+                    execQuiet("/system/bin/kill", "-9", String.valueOf(pid));
+                }
+            }
+            deletePathSilent(STORAGE_READY_PATH);
+            if (unmountFs && isPathMounted(FFS_STORAGE_MNT_DIR)) {
+                execQuiet("/system/bin/umount", FFS_STORAGE_MNT_DIR);
+            }
+        } catch (Throwable t) {
+            log("stopFfsStorageEngine note: " + t);
+        }
+    }
+
+    private void startFfsHidEngine(String hidMode) {
+        stopFfsHidEngine(false);
+        try {
+            if (!new File(ENGINE_BIN).canExecute()) {
+                throw new IOException("GhostPort 引擎二进制缺失或无执行权限: " + ENGINE_BIN);
+            }
+            File funcDir = new File(FFS_HID_FUNC_DIR);
+            if (!funcDir.isDirectory() && !funcDir.mkdirs()) {
+                throw new IOException("Failed to mkdir " + FFS_HID_FUNC_DIR);
+            }
+            File mntDir = new File(FFS_HID_MNT_DIR);
+            if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
+                throw new IOException("Failed to mkdir " + FFS_HID_MNT_DIR);
+            }
+            if (!isPathMounted(FFS_HID_MNT_DIR)) {
+                CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", "gphid", FFS_HID_MNT_DIR);
+                if (mr.code != 0) {
+                    throw new IOException("mount functionfs gphid failed: " + mr.out);
+                }
+            }
+            deletePathSilent(HID_READY_PATH);
+
+            List<String> cmd = new ArrayList<>();
+            cmd.add(ENGINE_BIN);
+            cmd.add("--hid-mode");
+            cmd.add(hidMode);
+            cmd.add("--ffs");
+            cmd.add(FFS_HID_MNT_DIR);
+            cmd.add("--ready-file");
+            cmd.add(HID_READY_PATH);
+            cmd.add("--stream-port");
+            cmd.add(String.valueOf(HID_TOUCH_STREAM_PORT));
+            cmd.add("--token-file");
+            cmd.add(ROOT_TOKEN_PATH);
+
+            File logFile = new File(HID_LOG_PATH);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            // CRITICAL: Disable Go async preemption (SIGURG) so FunctionFS EP0/EP1 I/O is never aborted mid-packet!
+            pb.environment().put("GODEBUG", "asyncpreemptoff=1");
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(logFile);
+            mFfsHidProc = pb.start();
+
+            long deadline = SystemClock.elapsedRealtime() + 3500L;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (new File(HID_READY_PATH).exists()) {
+                    log("ghostport-engine HID ready (mode=" + hidMode + ", port=" + HID_TOUCH_STREAM_PORT + ")");
+                    return;
+                }
+                if (!mFfsHidProc.isAlive()) {
+                    String errOut = readTrim(HID_LOG_PATH);
+                    throw new IOException(extractConciseEngineError(errOut));
+                }
+                sleepQuiet(35L);
+            }
+            String errOut = readTrim(HID_LOG_PATH);
+            stopFfsHidEngine(false);
+            throw new IOException("GhostPort HID 引擎启动超时: " + extractConciseEngineError(errOut));
+        } catch (IOException e) {
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
+    private void stopFfsHidEngine(boolean unmountFs) {
+        try {
+            if (mFfsHidProc != null) {
+                mFfsHidProc.destroy();
+                try {
+                    if (!mFfsHidProc.waitFor(700L, TimeUnit.MILLISECONDS)) {
+                        mFfsHidProc.destroyForcibly();
+                        mFfsHidProc.waitFor(300L, TimeUnit.MILLISECONDS);
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                mFfsHidProc = null;
+            }
+            for (int pid : findEnginePids(true)) {
+                if (!sendPosixSignal(pid, "SIGTERM")) {
+                    execQuiet("/system/bin/kill", "-TERM", String.valueOf(pid));
+                }
+            }
+            if (!findEnginePids(true).isEmpty()) {
+                sleepQuiet(250L);
+                for (int pid : findEnginePids(true)) {
+                    execQuiet("/system/bin/kill", "-9", String.valueOf(pid));
+                }
+            }
+            deletePathSilent(HID_READY_PATH);
+            if (unmountFs && isPathMounted(FFS_HID_MNT_DIR)) {
+                execQuiet("/system/bin/umount", FFS_HID_MNT_DIR);
+            }
+        } catch (Throwable t) {
+            log("stopFfsHidEngine note: " + t);
+        }
+    }
+
+    private void mountLunsInternal(List<LunSpec> specs, String strategy, boolean managedByRpc,
+                                   String requestedEngine, String usbSpeed, boolean preserveHid) {
+        synchronized (mUsbLock) {
+            mTransitioning = true;
+            mSuppressPopupUntil = SystemClock.elapsedRealtime() + 8000L;
+            try {
+                String ctrl = getUsbController();
+                boolean composite = "composite".equals(strategy);
+                String normSpeed = normalizeUsbSpeed(usbSpeed);
+                boolean useGoEngine = shouldUseGoEngine(specs, requestedEngine);
+
+                // OptiPlex 390 / ancient BIOS Rule #1:
+                // Pure boot mode MUST be strict Interface 0 ONLY (bNumInterfaces=1) unless the user
+                // explicitly stacks HID via setHidEnabledInternal(preserveHid=true) or uses composite mode.
+                // Also Apple Magic Trackpad 2 (05AC:0265) can never coexist with virtual drives.
+                boolean keepHid;
+                if ((!composite && !preserveHid) || "apple".equals(mHidMode)) {
+                    if (mHidActive) {
+                        log("Detaching active HID (mode=" + mHidMode + ") for clean virtual drive mount");
+                        mHid.closeAllStreams();
+                        mHidActive = false;
+                        mHidMode = "none";
+                        mHidComposite = false;
+                    }
+                    keepHid = false;
+                } else {
+                    keepHid = mHidActive;
+                }
+
+                String stackedHidMode = keepHid ? normalizeHidMode(mHidMode) : "none";
+                if (keepHid) {
+                    mHid.closeAllStreams();
+                    if ("ptp".equals(stackedHidMode)) {
+                        mHid.ensureKbdFunctionConfigured();
+                    } else {
+                        mHid.ensureFunctionsConfigured();
+                    }
+                }
+
+                if (!mVirtualDriveActive && !mHidActive) {
+                    String prevMode = detectCurrentAndroidMode();
+                    writeFileText(SAVED_MODE_PATH, prevMode);
+                    saveOriginalSerialIfNeeded();
+                    log("Mounting " + specs.size() + " LUN(s) [strategy=" + strategy
+                            + ", speed=" + normSpeed
+                            + ", engine=" + (useGoEngine ? "ghostport_go" : "kernel_msc")
+                            + "]; saved pre-mount mode=" + prevMode);
+                    if (!composite) {
+                        parkAndroidUsbAtZero(prevMode);
+                    }
+                    freezeGadgetHal();
+                } else {
+                    log("Updating virtual drives: " + specs.size() + " LUN(s) [strategy=" + strategy
+                            + ", speed=" + normSpeed
+                            + ", engine=" + (useGoEngine ? "ghostport_go" : "kernel_msc")
+                            + ", keepHid=" + keepHid + ", hidMode=" + stackedHidMode + "]");
+                    freezeGadgetHal();
+                }
+
+                // 1. Detach UDC cleanly so host sees fresh device attach
+                writeSilent(GADGET_DIR + "/UDC", "none");
+                sleepQuiet(380L);
+
+                if (!composite) {
+                    // Pure UEFI/BIOS/Windows Bootable Mode (zero os_desc, zero MTP/ADB)
+                    writeSilent(OS_DESC_DIR + "/use", "0");
+                    deletePathSilent(OS_DESC_LINK);
+                    clearConfigFunctionLinks();
+                } else {
+                    // Composite Coexistence Mode: keep existing MTP/ADB/etc., remove stale storage & HID links
+                    removeStorageLinksOnly();
+                    removeHidLinksOnly();
+                    if (listConfigFunctionTargets().isEmpty()) {
+                        if (new File(GADGET_DIR + "/functions/ffs.mtp").isDirectory()) {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"),
+                                    Paths.get(GADGET_DIR + "/functions/ffs.mtp"));
+                        }
+                        restoreStockDescriptorsOnly();
+                    }
+                }
+
+                // 2. Clean both storage engines & update HID engine cleanly while UDC=none and unlinked
+                stopFfsStorageEngine(!useGoEngine);
+                clearAllLuns();
+                if (keepHid && "ptp".equals(stackedHidMode)) {
+                    startFfsHidEngine("ptp");
+                } else {
+                    stopFfsHidEngine(true);
+                }
+
+                String storageFuncTarget;
+                if (useGoEngine) {
+                    // Unified GhostPort Go FunctionFS Storage Engine (FAT32 / DVD-ROM / USB-HDD)
+                    startFfsStorageEngine(specs);
+                    storageFuncTarget = FFS_STORAGE_FUNC_DIR;
+                    for (LunSpec sp : specs) {
+                        log("Configured ghostport_go lun." + sp.lun + " -> " + sp.kernelPath
+                                + " (mode=" + sp.driveMode + ", ro=" + sp.ro + ", bytes=" + new File(sp.kernelPath).length() + ")");
+                    }
+                } else {
+                    // Explicit Kernel f_mass_storage fallback
+                    int maxLun = 0;
+                    for (LunSpec sp : specs) {
+                        if (sp.lun > maxLun) maxLun = sp.lun;
+                    }
+                    for (int i = 0; i <= maxLun; i++) {
+                        File lunDir = new File(MSC_FUNC_DIR, "lun." + i);
+                        if (!lunDir.exists()) lunDir.mkdirs();
+                    }
+                    for (int i = MAX_LUNS - 1; i > maxLun; i--) {
+                        deleteDirSilent(new File(MSC_FUNC_DIR, "lun." + i));
+                    }
+
+                    writeSilent(MSC_FUNC_DIR + "/stall", "0");
+                    for (LunSpec sp : specs) {
+                        String ld = MSC_FUNC_DIR + "/lun." + sp.lun;
+                        writeSilent(ld + "/removable", "1");
+                        writeSilent(ld + "/nofua", "1");
+                        writeSilent(ld + "/cdrom", sp.cdrom ? "1" : "0");
+                        writeSilent(ld + "/ro", sp.ro ? "1" : "0");
+                        writeSilent(ld + "/inquiry_string", String.format(Locale.ROOT, "%-8s%-16s%-4s",
+                                "GhostPrt", sp.cdrom ? "GhostPort CD" : "GhostPort USB", "0100"));
+                        writeFileStrict(ld + "/file", sp.kernelPath);
+                        log("Configured kernel_msc lun." + sp.lun + " -> " + sp.kernelPath
+                                + " (mode=" + sp.driveMode + ", ro=" + sp.ro + ")");
+                    }
+                    storageFuncTarget = MSC_FUNC_DIR;
+                }
+
+                if (!composite) {
+                    // OptiPlex 390 / ancient BIOS Rule #2:
+                    // Default to clean USB 2.0 High-Speed (bcdUSB=0x0200, MaxPower=200mA);
+                    // only advertise SuperSpeed when explicitly requested ("ss").
+                    boolean superSpeed = "ss".equals(normSpeed);
+                    String primaryMode = specs.get(0).driveMode;
+                    String productStr = keepHid
+                            ? ("ptp".equals(stackedHidMode) ? "GhostPort Boot+PTP" : "GhostPort Boot+HID")
+                            : ("fat32".equals(primaryMode) ? "GhostPort Boot"
+                            : ("dvd".equals(primaryMode) ? "GhostPort DVD-ROM" : "GhostPort Disk"));
+                    String pidStr = keepHid
+                            ? ("ptp".equals(stackedHidMode) ? "0xa4ae" : "0xa4ac")
+                            : "0xa4a5";
+                    String cfgStr = keepHid
+                            ? ("ptp".equals(stackedHidMode) ? "msc_ptp" : "msc_hid")
+                            : "ghostport";
+                    writeSilent(GADGET_DIR + "/max_speed", superSpeed ? "super-speed-plus" : "high-speed");
+                    writeSilent(GADGET_DIR + "/bcdUSB", superSpeed ? "0x0210" : "0x0200");
+                    writeSilent(GADGET_DIR + "/bcdDevice", "0x0100");
+                    writeSilent(GADGET_DIR + "/bDeviceClass", "0x00");
+                    writeSilent(GADGET_DIR + "/bDeviceSubClass", "0x00");
+                    writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
+                    writeSilent(GADGET_DIR + "/idVendor", "0x0525");
+                    writeSilent(GADGET_DIR + "/idProduct", pidStr);
+                    writeSilent(CONFIG_DIR + "/MaxPower", superSpeed ? "500" : "200");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    writeSilent(CONFIG_DIR + "/strings/0x409/configuration", cfgStr);
+                    writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
+                    writeSilent(GADGET_DIR + "/strings/0x409/product", productStr);
+                    writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", buildBotSerial());
+                    Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(storageFuncTarget));
+                    if (keepHid) {
+                        if ("ptp".equals(stackedHidMode)) {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(FFS_HID_FUNC_DIR));
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function2"), Paths.get(HidController.HID_KBD_DIR));
+                        } else {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_KBD_DIR));
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function2"), Paths.get(HidController.HID_MOUSE_DIR));
+                        }
+                    }
+                } else {
+                    String slot = findFreeConfigSlot();
+                    Files.createSymbolicLink(Paths.get(CONFIG_DIR, slot), Paths.get(storageFuncTarget));
+                    if (keepHid) {
+                        if ("ptp".equals(stackedHidMode)) {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(FFS_HID_FUNC_DIR));
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_KBD_DIR));
+                        } else {
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_KBD_DIR));
+                            Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_MOUSE_DIR));
+                        }
+                    }
+                }
+
+                writeSilent(GADGET_DIR + "/UDC", ctrl);
+
+                mActiveLuns = new ArrayList<>(specs);
+                mMountStrategy = strategy;
+                mUsbSpeed = normSpeed;
+                mRequestedEngine = requestedEngine;
+                mActiveEngine = useGoEngine ? "ghostport_go" : "kernel_msc";
+                mManagedByRpc = managedByRpc;
+                mVirtualDriveActive = true;
+                log("Virtual drives active on UDC=" + readTrim(GADGET_DIR + "/UDC")
+                        + " (strategy=" + strategy + ", speed=" + mUsbSpeed + ", engine=" + mActiveEngine
+                        + ", hidMode=" + (keepHid ? stackedHidMode : "none") + ", count=" + specs.size() + ")");
+            } catch (Throwable t) {
+                log("mountLunsInternal error: " + t);
+                stopFfsStorageEngine(true);
+                if (!mHidActive) {
+                    stopFfsHidEngine(true);
+                }
+                throw new RuntimeException(t.getMessage() != null ? t.getMessage() : "Mount failed: " + t, t);
+            } finally {
+                mTransitioning = false;
+                mSuppressPopupUntil = SystemClock.elapsedRealtime() + 3000L;
+            }
+        }
+    }
+
+    private void unmountLunInternal(int targetLun) {
+        synchronized (mUsbLock) {
+            if (!mVirtualDriveActive && readKernelActiveLuns().isEmpty() && !isStorageFunctionLinked()) {
+                return;
+            }
+            if (targetLun >= 0 && mVirtualDriveActive) {
+                List<LunSpec> remaining = new ArrayList<>();
+                for (LunSpec sp : mActiveLuns) {
+                    if (sp.lun != targetLun) remaining.add(sp);
+                }
+                if (!remaining.isEmpty()) {
+                    mountLunsInternal(remaining, mMountStrategy, mManagedByRpc, mRequestedEngine, mUsbSpeed, mHidActive);
+                    return;
+                }
+            }
+            exitVirtualDrivesInternal();
+        }
+    }
+
+    private void exitVirtualDrivesInternal() {
+        synchronized (mUsbLock) {
+            mTransitioning = true;
+            mSuppressPopupUntil = SystemClock.elapsedRealtime() + 6000L;
+            try {
+                String savedMode = readTrim(SAVED_MODE_PATH);
+                if (savedMode.isEmpty()) savedMode = "charging";
+                boolean wasComposite = "composite".equals(mMountStrategy) || mHidComposite;
+                log("Exiting virtual drives (wasComposite=" + wasComposite + ", engine=" + mActiveEngine + "); restoring mode=" + savedMode);
+
+                mHid.closeAllStreams();
+                writeSilent(GADGET_DIR + "/UDC", "none");
+                sleepQuiet(350L);
+
+                clearConfigFunctionLinks();
+                deletePathSilent(OS_DESC_LINK);
+
+                stopFfsStorageEngine(true);
+                stopFfsHidEngine(true);
+                clearAllLuns();
+                for (int i = MAX_LUNS - 1; i >= 1; i--) {
+                    deleteDirSilent(new File(MSC_FUNC_DIR, "lun." + i));
+                }
+                writeSilent(MSC_FUNC_DIR + "/stall", "0");
+
+                restoreStockDescriptorsOnly();
+                setPropSafe("sys.usb.state", "mtp");
+                setPropSafe("vendor.usb.state", "mtp");
+
+                resumeGadgetHal();
+                sleepQuiet(450L);
+
+                deletePathSilent(SAVED_MODE_PATH);
+                mVirtualDriveActive = false;
+                mManagedByRpc = false;
+                mMountStrategy = "pure";
+                mUsbSpeed = "hs";
+                mRequestedEngine = "auto";
+                mActiveEngine = "none";
+                mHidActive = false;
+                mHidMode = "none";
+                mHidComposite = false;
+                mActiveLuns = new ArrayList<>();
+
+                // If exiting composite mode where UsbDeviceManager stayed at non-zero functions,
+                // briefly park at 0L so restoreAndroidUsbMode triggers a fresh HAL rebind immediately.
+                if (wasComposite && !"charging".equals(savedMode) && getCurrentFunctionsSafe() != FUNC_NONE) {
+                    setCurrentFunctionsSafe(FUNC_NONE);
+                    sleepQuiet(500L);
+                }
+
+                restoreAndroidUsbMode(savedMode);
+                log("Virtual drive exit complete; UDC=" + readTrim(GADGET_DIR + "/UDC")
+                        + ", funcs=" + funcsToName(getCurrentFunctionsSafe()));
+            } catch (Throwable t) {
+                log("exitVirtualDrivesInternal error: " + t);
+                checkDeadSystem(t);
+                mVirtualDriveActive = false;
+                mManagedByRpc = false;
+                mActiveEngine = "none";
+            } finally {
+                mTransitioning = false;
+                mSuppressPopupUntil = SystemClock.elapsedRealtime() + 3500L;
+            }
+        }
+    }
+
+    private void restoreStockDescriptorsOnly() {
+        String origSerial = readTrim(SAVED_SERIAL_PATH);
+        if (!origSerial.isEmpty()) {
+            writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", origSerial);
+            deletePathSilent(SAVED_SERIAL_PATH);
+        }
+        writeSilent(GADGET_DIR + "/max_speed", "super-speed-plus");
+        writeSilent(GADGET_DIR + "/bcdUSB", "0x0210");
+        writeSilent(GADGET_DIR + "/bcdDevice", "0x0612");
+        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "Xiaomi");
+        writeSilent(GADGET_DIR + "/strings/0x409/product", "Xiaomi 17 Pro Max");
+        writeSilent(CONFIG_DIR + "/MaxPower", "900");
+        writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "android");
+    }
+
+    private void clearAllLuns() {
+        for (int i = 0; i < MAX_LUNS; i++) {
+            File lunDir = new File(MSC_FUNC_DIR, "lun." + i);
+            if (lunDir.isDirectory()) {
+                writeSilent(lunDir.getAbsolutePath() + "/forced_eject", "1");
+                writeSilent(lunDir.getAbsolutePath() + "/file", "");
+                writeSilent(lunDir.getAbsolutePath() + "/cdrom", "0");
+                writeSilent(lunDir.getAbsolutePath() + "/ro", "0");
+                writeSilent(lunDir.getAbsolutePath() + "/removable", "1");
+            }
+        }
+    }
+
+    private List<LunSpec> readKernelActiveLuns() {
+        List<LunSpec> out = new ArrayList<>();
+        for (int i = 0; i < MAX_LUNS; i++) {
+            File lunDir = new File(MSC_FUNC_DIR, "lun." + i);
+            if (!lunDir.isDirectory()) continue;
+            String f = readTrim(lunDir.getAbsolutePath() + "/file");
+            if (!f.isEmpty()) {
+                boolean cdrom = "1".equals(readTrim(lunDir.getAbsolutePath() + "/cdrom"));
+                boolean ro = "1".equals(readTrim(lunDir.getAbsolutePath() + "/ro"));
+                out.add(new LunSpec(i, toDisplayPath(f), f, cdrom, ro));
+            }
+        }
+        return out;
+    }
+
+    // ==================== 3-Mode USB HID Controller (Mouse / Win PTP / Apple Magic Trackpad 2) ====================
+
+    private void setHidEnabledInternal(boolean enable, String rawMode, boolean composite) {
+        synchronized (mUsbLock) {
+            if (!enable) {
+                if (!mHidActive && !isHidLinked() && mFfsHidProc == null) return;
+                mHid.closeAllStreams();
+                if (mVirtualDriveActive && !mActiveLuns.isEmpty()) {
+                    mHidActive = false;
+                    mHidMode = "none";
+                    mHidComposite = false;
+                    mountLunsInternal(mActiveLuns, mMountStrategy, mManagedByRpc, mRequestedEngine, mUsbSpeed, false);
+                    return;
+                }
+                exitVirtualDrivesInternal();
+                return;
+            }
+
+            String mode = normalizeHidMode(rawMode);
+            // Apple Magic Trackpad 2 (05AC:0265) MUST be standalone with clean Apple identity
+            boolean effComposite = "apple".equals(mode) ? false : composite;
+
+            // If switching between standalone <-> composite HID without virtual drives, restore cleanly first
+            if (!mVirtualDriveActive && mHidActive && (mHidComposite != effComposite)) {
+                exitVirtualDrivesInternal();
+            }
+
+            // If virtual drives are currently active:
+            if (mVirtualDriveActive && !mActiveLuns.isEmpty()) {
+                if ("apple".equals(mode)) {
+                    // Cleanly unmount virtual drives first because Apple VID/PID requires clean Magic Trackpad 2 identity
+                    if ("composite".equals(mMountStrategy)) {
+                        log("Apple Magic Trackpad 2 requested while composite virtual drives active; exiting drives first");
+                        exitVirtualDrivesInternal();
+                    }
+                    // For pure virtual drives, we will tear down storage in-place under UDC=none below while preserving SAVED_MODE_PATH
+                } else {
+                    // "mouse" and "ptp" can stack cleanly onto active virtual drives!
+                    String prevHidMode = mHidMode;
+                    boolean prevHidActive = mHidActive;
+                    boolean prevHidComposite = mHidComposite;
+                    try {
+                        mHidActive = true;
+                        mHidMode = mode;
+                        mHidComposite = "composite".equals(mMountStrategy);
+                        mountLunsInternal(mActiveLuns, mMountStrategy, mManagedByRpc, mRequestedEngine, mUsbSpeed, true);
+                        waitForHidNodes(mode);
+                        return;
+                    } catch (Throwable t) {
+                        mHidActive = prevHidActive;
+                        mHidMode = prevHidMode;
+                        mHidComposite = prevHidComposite;
+                        throw t;
+                    }
+                }
+            }
+
+            mTransitioning = true;
+            mSuppressPopupUntil = SystemClock.elapsedRealtime() + 8000L;
+            try {
+                String ctrl = getUsbController();
+                mHid.closeAllStreams();
+                if ("mouse".equals(mode)) {
+                    mHid.ensureFunctionsConfigured();
+                } else {
+                    mHid.ensureKbdFunctionConfigured();
+                }
+
+                boolean alreadyOwnedGadget = mHidActive || mVirtualDriveActive;
+                if (!alreadyOwnedGadget) {
+                    String prevMode = detectCurrentAndroidMode();
+                    writeFileText(SAVED_MODE_PATH, prevMode);
+                    saveOriginalSerialIfNeeded();
+                    log("Enabling USB HID [mode=" + mode + ", composite=" + effComposite + "]; saved mode=" + prevMode);
+                    if (!effComposite) {
+                        parkAndroidUsbAtZero(prevMode);
+                    }
+                    freezeGadgetHal();
+                } else {
+                    log("Switching USB HID [mode=" + mode + ", composite=" + effComposite
+                            + ", fromVirtualDrive=" + mVirtualDriveActive + ", prevHidMode=" + mHidMode + "]");
+                    freezeGadgetHal();
+                }
+
+                // 1. Detach UDC cleanly before modifying FunctionFS or descriptors
+                writeSilent(GADGET_DIR + "/UDC", "none");
+                sleepQuiet(350L);
+
+                if (!effComposite) {
+                    writeSilent(OS_DESC_DIR + "/use", "0");
+                    deletePathSilent(OS_DESC_LINK);
+                    clearConfigFunctionLinks();
+                } else {
+                    removeHidLinksOnly();
+                }
+
+                // If transitioning from pure virtual drive -> Apple mode, tear down storage cleanly now
+                if (mVirtualDriveActive || isStorageFunctionLinked() || !readKernelActiveLuns().isEmpty()) {
+                    stopFfsStorageEngine(true);
+                    clearAllLuns();
+                    for (int i = MAX_LUNS - 1; i >= 1; i--) {
+                        deleteDirSilent(new File(MSC_FUNC_DIR, "lun." + i));
+                    }
+                    mVirtualDriveActive = false;
+                    mManagedByRpc = false;
+                    mMountStrategy = "pure";
+                    mUsbSpeed = "hs";
+                    mRequestedEngine = "auto";
+                    mActiveEngine = "none";
+                    mActiveLuns = new ArrayList<>();
+                }
+
+                // 2. Start/stop Go FunctionFS HID engine cleanly while UDC=none and ffs.gphid is unlinked
+                if ("ptp".equals(mode) || "apple".equals(mode)) {
+                    startFfsHidEngine(mode);
+                } else {
+                    stopFfsHidEngine(true);
+                }
+
+                // 3. Configure descriptors & link ConfigFS functions
+                if (!effComposite) {
+                    writeSilent(GADGET_DIR + "/max_speed", "high-speed");
+                    writeSilent(GADGET_DIR + "/bcdUSB", "0x0200");
+                    writeSilent(GADGET_DIR + "/bDeviceClass", "0x00");
+                    writeSilent(GADGET_DIR + "/bDeviceSubClass", "0x00");
+                    writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
+                    writeSilent(CONFIG_DIR + "/MaxPower", "200");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", buildBotSerial());
+
+                    if ("apple".equals(mode)) {
+                        writeSilent(GADGET_DIR + "/idVendor", "0x05AC");
+                        writeSilent(GADGET_DIR + "/idProduct", "0x0265");
+                        writeSilent(GADGET_DIR + "/bcdDevice", "0x0804");
+                        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "Apple Inc.");
+                        writeSilent(GADGET_DIR + "/strings/0x409/product", "Magic Trackpad 2");
+                        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "Magic Trackpad 2");
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(FFS_HID_FUNC_DIR));
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_KBD_DIR));
+                    } else if ("ptp".equals(mode)) {
+                        writeSilent(GADGET_DIR + "/idVendor", "0x0525");
+                        writeSilent(GADGET_DIR + "/idProduct", "0xa4ad");
+                        writeSilent(GADGET_DIR + "/bcdDevice", "0x0100");
+                        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
+                        writeSilent(GADGET_DIR + "/strings/0x409/product", "GhostPort Precision");
+                        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "ptp");
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(FFS_HID_FUNC_DIR));
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_KBD_DIR));
+                    } else {
+                        writeSilent(GADGET_DIR + "/idVendor", "0x0525");
+                        writeSilent(GADGET_DIR + "/idProduct", "0xa4ac");
+                        writeSilent(GADGET_DIR + "/bcdDevice", "0x0100");
+                        writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
+                        writeSilent(GADGET_DIR + "/strings/0x409/product", "GhostPort Input");
+                        writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "hid");
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function0"), Paths.get(HidController.HID_KBD_DIR));
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function1"), Paths.get(HidController.HID_MOUSE_DIR));
+                    }
+                } else {
+                    if ("ptp".equals(mode)) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(FFS_HID_FUNC_DIR));
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_KBD_DIR));
+                    } else {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_KBD_DIR));
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, findFreeConfigSlot()), Paths.get(HidController.HID_MOUSE_DIR));
+                    }
+                }
+
+                writeSilent(GADGET_DIR + "/UDC", ctrl);
+                mHidActive = true;
+                mHidMode = mode;
+                mHidComposite = effComposite;
+                waitForHidNodes(mode);
+                log("USB HID active on UDC=" + readTrim(GADGET_DIR + "/UDC")
+                        + " mode=" + mode
+                        + " kbd=" + mHid.getKbdDevPath()
+                        + ("mouse".equals(mode) ? (" mouse=" + mHid.getMouseDevPath()) : (" streamPort=" + HID_TOUCH_STREAM_PORT)));
+            } catch (Throwable t) {
+                log("setHidEnabledInternal error: " + t);
+                stopFfsHidEngine(true);
+                mHidActive = false;
+                mHidMode = "none";
+                mHidComposite = false;
+                if (!mVirtualDriveActive && readTrim(GADGET_DIR + "/UDC").isEmpty()) {
+                    resumeGadgetHal();
+                }
+                throw new RuntimeException("HID enable failed: " + t.getMessage(), t);
+            } finally {
+                mTransitioning = false;
+                mSuppressPopupUntil = SystemClock.elapsedRealtime() + 3000L;
+            }
+        }
+    }
+
+    private void waitForHidNodes(String hidMode) {
+        long deadline = SystemClock.elapsedRealtime() + 800L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if ("mouse".equals(hidMode) ? mHid.isReady() : mHid.isKbdReady()) return;
+            sleepQuiet(50L);
+        }
+    }
+
+    /**
+     * Routes HTTP /api/hid/mouse calls to the Go precision HID engine (port 22293, 36-byte frameType 0x02)
+     * when running in Windows PTP or Apple Magic Trackpad 2 mode (where hid.mouse is not linked).
+     */
+    private void sendMouseViaTouchEngine(int dx, int dy, int wheel, int buttons, String click) throws IOException {
+        try (Socket s = new Socket("127.0.0.1", HID_TOUCH_STREAM_PORT)) {
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(2500);
+            InputStream in = new BufferedInputStream(s.getInputStream(), 64);
+            OutputStream out = s.getOutputStream();
+            out.write((mRpcToken + "\n").getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            String resp = readHttpLine(in);
+            if (resp == null || !resp.trim().startsWith("OK")) {
+                throw new IOException("Touch HID stream auth failed: " + resp);
+            }
+
+            byte[] frame = new byte[36];
+            int remX = dx, remY = dy, remW = wheel;
+            while (remX != 0 || remY != 0 || remW != 0) {
+                int stepX = Math.max(-127, Math.min(127, remX));
+                int stepY = Math.max(-127, Math.min(127, remY));
+                int stepW = Math.max(-127, Math.min(127, remW));
+                remX -= stepX;
+                remY -= stepY;
+                remW -= stepW;
+                Arrays.fill(frame, (byte) 0);
+                frame[0] = 0x02;
+                frame[1] = (byte) (buttons & 0x07);
+                frame[2] = (byte) stepX;
+                frame[3] = (byte) stepY;
+                frame[4] = (byte) stepW;
+                out.write(frame);
+                out.flush();
+                if (remX != 0 || remY != 0 || remW != 0) sleepQuiet(4L);
+            }
+
+            if (click != null && !click.isEmpty() && !"none".equalsIgnoreCase(click)) {
+                String c = click.trim().toLowerCase(Locale.ROOT);
+                int mask = 0;
+                int reps = 1;
+                if ("left".equals(c) || "l".equals(c)) mask = 0x01;
+                else if ("right".equals(c) || "r".equals(c)) mask = 0x02;
+                else if ("middle".equals(c) || "m".equals(c)) mask = 0x04;
+                else if ("double".equals(c) || "dbl".equals(c)) { mask = 0x01; reps = 2; }
+                if (mask != 0) {
+                    for (int i = 0; i < reps; i++) {
+                        Arrays.fill(frame, (byte) 0);
+                        frame[0] = 0x02;
+                        frame[1] = (byte) mask;
+                        out.write(frame);
+                        out.flush();
+                        sleepQuiet(22L);
+                        frame[1] = 0;
+                        out.write(frame);
+                        out.flush();
+                        if (i + 1 < reps) sleepQuiet(45L);
+                    }
+                }
+            } else if (dx == 0 && dy == 0 && wheel == 0) {
+                Arrays.fill(frame, (byte) 0);
+                frame[0] = 0x02;
+                frame[1] = (byte) (buttons & 0x07);
+                out.write(frame);
+                out.flush();
+            }
+        }
+    }
+
+    // ==================== Android USB Mode Switching (Charging/MTP/PTP/RNDIS/NCM) ====================
+
+    private void switchAndroidModeDirect(String target) {
+        synchronized (mUsbLock) {
+            if (mVirtualDriveActive || mHidActive || !readKernelActiveLuns().isEmpty() || isStorageFunctionLinked() || isHidLinked()) {
+                writeFileText(SAVED_MODE_PATH, target);
+                exitVirtualDrivesInternal();
+                return;
+            }
+
+            resumeGadgetHal();
+            long cur = getCurrentFunctionsSafe();
+            String curLinks = listConfigFunctionTargets().toString();
+            boolean isTetherNow = (cur & (FUNC_RNDIS | FUNC_NCM)) != 0
+                    || isNetworkIfaceUp("rndis0") || isNetworkIfaceUp("ncm0")
+                    || curLinks.contains("rndis") || curLinks.contains("ncm");
+
+            if (!"rndis".equals(target) && !"ncm".equals(target) && isTetherNow) {
+                parkAndroidUsbAtZero(curLinks.contains("ncm") || (cur & FUNC_NCM) != 0 ? "ncm" : "rndis");
+            } else if ("rndis".equals(target) && ((cur & FUNC_NCM) != 0 || curLinks.contains("ncm"))) {
+                parkAndroidUsbAtZero("ncm");
+            } else if ("ncm".equals(target) && ((cur & FUNC_RNDIS) != 0 || curLinks.contains("rndis"))) {
+                parkAndroidUsbAtZero("rndis");
+            }
+
+            if ("rndis".equals(target)) {
+                startUsbTetheringClean(TETHERING_USB, FUNC_RNDIS);
+            } else if ("ncm".equals(target)) {
+                ensureNcmFunctionReady();
+                startUsbTetheringClean(TETHERING_NCM, FUNC_NCM);
+            } else if ("mtp".equals(target)) {
+                applyAndroidFunctionsWithFallback(FUNC_MTP);
+            } else if ("ptp".equals(target)) {
+                applyAndroidFunctionsWithFallback(FUNC_PTP);
+            } else if ("charging".equals(target)) {
+                if (getCurrentFunctionsSafe() != FUNC_NONE) {
+                    setCurrentFunctionsSafe(FUNC_NONE);
+                    sleepQuiet(750L);
+                }
+                long wantHal = isAdbReady() ? FUNC_ADB : FUNC_MTP;
+                String wantToken = (wantHal == FUNC_ADB) ? "ffs.adb" : "ffs.mtp";
+                if (readTrim(GADGET_DIR + "/UDC").isEmpty() || !listConfigFunctionTargets().toString().contains(wantToken)) {
+                    prepareConfigFsForHalIfUdcEmpty();
+                    callHalSetFunctions(wantHal);
+                }
+            }
+        }
+    }
+
+    private void ensureNcmFunctionReady() {
+        try {
+            File ncmDir = new File(NCM_FUNC_DIR);
+            if (!ncmDir.isDirectory()) {
+                setPropSafe("vendor.usb.config.ncm", "1");
+                long deadline = SystemClock.elapsedRealtime() + 400L;
+                while (SystemClock.elapsedRealtime() < deadline && !ncmDir.isDirectory()) {
+                    sleepQuiet(40L);
+                }
+            }
+            if (!ncmDir.isDirectory()) {
+                ncmDir.mkdirs();
+                execQuiet("/system/bin/chown", "-R", "system:usb", NCM_FUNC_DIR);
+                execQuiet("/system/bin/chmod", "0770", NCM_FUNC_DIR);
+            }
+            String curIf = readTrim(NCM_FUNC_DIR + "/ifname");
+            if (curIf.isEmpty() || !curIf.startsWith("ncm")) {
+                writeSilent(NCM_FUNC_DIR + "/ifname", "ncm%d");
+            }
+        } catch (Throwable t) {
+            log("ensureNcmFunctionReady note: " + t);
+        }
+    }
+
+    private void parkAndroidUsbAtZero(String curMode) {
+        try {
+            boolean isNcm = "ncm".equals(curMode) || isNetworkIfaceUp("ncm0");
+            boolean isRndis = "rndis".equals(curMode) || isNetworkIfaceUp("rndis0");
+            if (isRndis || isNcm) {
+                if (isRndis) bringIfaceDownQuiet("rndis0");
+                if (isNcm) bringIfaceDownQuiet("ncm0");
+                TetheringManager tm = getTetheringManager();
+                if (tm != null) {
+                    tm.stopTethering(isNcm ? TETHERING_NCM : TETHERING_USB);
+                }
+                long deadline = SystemClock.elapsedRealtime() + 1400L;
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    long f = getCurrentFunctionsSafe();
+                    if ((f & (FUNC_RNDIS | FUNC_NCM)) == 0 && !isNetworkIfaceUp("rndis0") && !isNetworkIfaceUp("ncm0")) {
+                        break;
+                    }
+                    sleepQuiet(60L);
+                }
+                if (getCurrentFunctionsSafe() != FUNC_NONE) {
+                    setCurrentFunctionsSafe(FUNC_NONE);
+                }
+                sleepQuiet(750L);
+            } else if (getCurrentFunctionsSafe() != FUNC_NONE) {
+                setCurrentFunctionsSafe(FUNC_NONE);
+                sleepQuiet(750L);
+            }
+        } catch (Throwable t) {
+            log("parkAndroidUsbAtZero note: " + t);
+            checkDeadSystem(t);
+        }
+    }
+
+    private void restoreAndroidUsbMode(String mode) {
+        switch (mode) {
+            case "rndis":
+                startUsbTetheringClean(TETHERING_USB, FUNC_RNDIS);
+                break;
+            case "ncm":
+                ensureNcmFunctionReady();
+                startUsbTetheringClean(TETHERING_NCM, FUNC_NCM);
+                break;
+            case "ptp":
+                applyAndroidFunctionsWithFallback(FUNC_PTP);
+                break;
+            case "midi":
+                applyAndroidFunctionsWithFallback(FUNC_MIDI);
+                break;
+            case "charging":
+                long halChargingFunc = isAdbReady() ? FUNC_ADB : FUNC_MTP;
+                prepareConfigFsForHalIfUdcEmpty();
+                callHalSetFunctions(halChargingFunc);
+                break;
+            case "mtp":
+            default:
+                applyAndroidFunctionsWithFallback(FUNC_MTP);
+                break;
+        }
+    }
+
+    private static boolean isExpectedHalFunctionLinked(long targetFunc) {
+        String all = listConfigFunctionTargets().toString();
+        if ((targetFunc & FUNC_RNDIS) != 0) return all.contains("rndis");
+        if ((targetFunc & FUNC_NCM) != 0) return all.contains("ncm");
+        if ((targetFunc & FUNC_PTP) != 0) return all.contains("ptp");
+        if ((targetFunc & FUNC_MIDI) != 0) return all.contains("midi");
+        if ((targetFunc & FUNC_MTP) != 0) return all.contains("mtp");
+        return !all.isEmpty() && !all.contains("mass_storage")
+                && !all.contains("ffs.ghostport") && !all.contains("ffs.usbdeck")
+                && !all.contains("ffs.gphid") && !all.contains("hid.");
+    }
+
+    private void startUsbTetheringClean(int tetherType, long fallbackFunc) {
+        prepareConfigFsForHalIfUdcEmpty();
+        TetheringManager tm = getTetheringManager();
+        if (tm != null) {
+            CountDownLatch latch = new CountDownLatch(1);
+            final int[] err = new int[]{-1};
+            try {
+                tm.startTethering(tetherType, Runnable::run,
+                        new TetheringManager.StartTetheringCallback() {
+                            @Override
+                            public void onTetheringStarted() {
+                                err[0] = 0;
+                                latch.countDown();
+                            }
+
+                            @Override
+                            public void onTetheringFailed(int error) {
+                                err[0] = error;
+                                latch.countDown();
+                            }
+                        });
+                latch.await(1800L, TimeUnit.MILLISECONDS);
+                log("startTethering(" + tetherType + ") callback result=" + err[0]);
+            } catch (Throwable t) {
+                log("startTethering exception: " + t);
+                checkDeadSystem(t);
+            }
+        }
+        long deadline = SystemClock.elapsedRealtime() + 1200L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (!readTrim(GADGET_DIR + "/UDC").isEmpty() && isExpectedHalFunctionLinked(fallbackFunc)) {
+                return;
+            }
+            sleepQuiet(80L);
+        }
+        if (readTrim(GADGET_DIR + "/UDC").isEmpty() || !isExpectedHalFunctionLinked(fallbackFunc)) {
+            log("Gadget not yet switched to " + fallbackFunc + " after startTethering; invoking HAL fallback");
+            prepareConfigFsForHalIfUdcEmpty();
+            long halFunc = isAdbReady() ? (fallbackFunc | FUNC_ADB) : fallbackFunc;
+            callHalSetFunctions(halFunc);
+        }
+    }
+
+    private void applyAndroidFunctionsWithFallback(long targetFunc) {
+        prepareConfigFsForHalIfUdcEmpty();
+        setCurrentFunctionsSafe(targetFunc);
+        long deadline = SystemClock.elapsedRealtime() + 1100L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (!readTrim(GADGET_DIR + "/UDC").isEmpty() && isExpectedHalFunctionLinked(targetFunc)) {
+                return;
+            }
+            sleepQuiet(80L);
+        }
+        if (readTrim(GADGET_DIR + "/UDC").isEmpty() || !isExpectedHalFunctionLinked(targetFunc)) {
+            log("Gadget not yet switched to " + targetFunc + " after setCurrentFunctions; invoking direct HAL fallback");
+            prepareConfigFsForHalIfUdcEmpty();
+            long halFunc = (targetFunc == FUNC_NONE)
+                    ? (isAdbReady() ? FUNC_ADB : FUNC_MTP)
+                    : (isAdbReady() ? (targetFunc | FUNC_ADB) : targetFunc);
+            callHalSetFunctions(halFunc);
+        }
+    }
+
+    /**
+     * Enhanced self-heal: repairs empty UDC, dangling ffs.adb, stale mass_storage,
+     * AND split-brain (e.g. UsbManager=charging(0) while ConfigFS still links gsi.rndis / ncm.gs6).
+     */
+    private String recoverBrokenAndroidGadgetIfNeeded(String reason) {
+        synchronized (mUsbLock) {
+            if (mVirtualDriveActive || mHidActive || mTransitioning) return "Virtual drive/HID active; skip heal";
+            if (!readKernelActiveLuns().isEmpty()) return "LUN file active; skip heal";
+
+            String udc = readTrim(GADGET_DIR + "/UDC");
+            long curFuncs = getCurrentFunctionsSafe();
+            String links = listConfigFunctionTargets().toString();
+            boolean brokenAdb = isAdbLinkedInConfig() && !isAdbReady();
+            boolean staleMsc = isStorageFunctionLinked() || isHidLinked();
+            boolean splitBrainTether = (curFuncs == FUNC_NONE)
+                    && ((links.contains("rndis") && !isNetworkIfaceUp("rndis0"))
+                    || (links.contains("ncm") && !isNetworkIfaceUp("ncm0")));
+
+            if (!udc.isEmpty() && !brokenAdb && !staleMsc && !splitBrainTether) {
+                return "USB gadget healthy (no repair needed)";
+            }
+
+            log("Recovering Android USB gadget (reason=" + reason + ", udc='" + udc
+                    + "', brokenAdb=" + brokenAdb + ", staleMsc=" + staleMsc
+                    + ", splitBrain=" + splitBrainTether + ")");
+            resumeGadgetHal();
+            if (!udc.isEmpty()) {
+                writeSilent(GADGET_DIR + "/UDC", "none");
+                sleepQuiet(250L);
+            }
+            clearConfigFunctionLinks();
+            deletePathSilent(OS_DESC_LINK);
+            if (staleMsc) {
+                stopFfsStorageEngine(true);
+                stopFfsHidEngine(true);
+            }
+
+            long halFunc;
+            if ((curFuncs & FUNC_RNDIS) != 0) {
+                halFunc = FUNC_RNDIS;
+            } else if ((curFuncs & FUNC_NCM) != 0) {
+                ensureNcmFunctionReady();
+                halFunc = FUNC_NCM;
+            } else if ((curFuncs & FUNC_PTP) != 0) {
+                halFunc = FUNC_PTP;
+            } else if ((curFuncs & FUNC_MIDI) != 0) {
+                halFunc = FUNC_MIDI;
+            } else if ((curFuncs & FUNC_MTP) != 0) {
+                halFunc = FUNC_MTP;
+            } else {
+                halFunc = isAdbReady() ? FUNC_ADB : FUNC_MTP;
+            }
+            if (isAdbReady()) {
+                halFunc |= FUNC_ADB;
+            }
+            callHalSetFunctions(halFunc);
+            String msg = "Recovered USB gadget (UDC=" + readTrim(GADGET_DIR + "/UDC") + ")";
+            log(msg);
+            return msg;
+        }
+    }
+
+    private void prepareConfigFsForHalIfUdcEmpty() {
+        if (readTrim(GADGET_DIR + "/UDC").isEmpty()) {
+            deletePathSilent(OS_DESC_LINK);
+            if (isStorageFunctionLinked() || isHidLinked() || (isAdbLinkedInConfig() && !isAdbReady())) {
+                clearConfigFunctionLinks();
+            }
+        }
+    }
+
+    // ==================== Configurable Image Directories (DriveDroid-style) ====================
+
+    private void loadDirsConfig() {
+        synchronized (mDirsLock) {
+            mImageDirs = new ArrayList<>(Arrays.asList(DEFAULT_IMAGE_DIRS));
+            mDefaultImageDir = "/sdcard/GhostPort";
+            mScanRecursive = true;
+            File f = new File(DIRS_CONFIG_PATH);
+            boolean migrated = false;
+            if (!f.isFile()) {
+                File legacyUsbDeck = new File(LEGACY_USBDECK_DIRS_CONFIG_PATH);
+                File legacyOld = new File(LEGACY_DIRS_CONFIG_PATH);
+                if (legacyUsbDeck.isFile()) {
+                    f = legacyUsbDeck;
+                    migrated = true;
+                } else if (legacyOld.isFile()) {
+                    f = legacyOld;
+                    migrated = true;
+                } else {
+                    return;
+                }
+            }
+            try {
+                Map<String, Object> cfg = JsonUtil.parseObject(readTrim(f.getAbsolutePath()));
+                Object dl = cfg.get("dirs");
+                if (dl instanceof List) {
+                    List<String> loaded = new ArrayList<>();
+                    for (Object o : (List<?>) dl) {
+                        if (o == null) continue;
+                        String norm = normalizeUserDir(String.valueOf(o));
+                        if (norm != null && !loaded.contains(norm)) loaded.add(norm);
+                    }
+                    if (migrated && !loaded.contains("/sdcard/GhostPort")) {
+                        loaded.add(0, "/sdcard/GhostPort");
+                    }
+                    if (!loaded.isEmpty()) mImageDirs = loaded;
+                }
+                String def = normalizeUserDir(JsonUtil.str(cfg, "default_dir", ""));
+                if (def != null) mDefaultImageDir = def;
+                else if (!mImageDirs.isEmpty()) mDefaultImageDir = mImageDirs.get(0);
+                mScanRecursive = JsonUtil.bool(cfg, "recursive", true);
+                if (migrated) {
+                    saveDirsConfigLocked();
+                    log("Migrated image dirs config from " + f.getAbsolutePath() + " -> " + DIRS_CONFIG_PATH
+                            + " (" + mImageDirs.size() + " dirs, default=" + mDefaultImageDir + ")");
+                } else {
+                    log("Loaded image dirs config (" + mImageDirs.size() + " dirs, default=" + mDefaultImageDir + ", recursive=" + mScanRecursive + ")");
+                }
+            } catch (Throwable t) {
+                log("loadDirsConfig note: " + t);
+            }
+        }
+    }
+
+    private void saveDirsConfigLocked() {
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("dirs", new ArrayList<>(mImageDirs));
+        cfg.put("default_dir", mDefaultImageDir);
+        cfg.put("recursive", mScanRecursive);
+        writeFileText(DIRS_CONFIG_PATH, JsonUtil.stringify(cfg));
+    }
+
+    private Map<String, Object> buildDirsConfigMap() {
+        synchronized (mDirsLock) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("dirs", new ArrayList<>(mImageDirs));
+            m.put("default_dir", mDefaultImageDir);
+            m.put("recursive", mScanRecursive);
+            return m;
+        }
+    }
+
+    private String normalizeUserDir(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        while (s.length() > 1 && s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.isEmpty()) return null;
+        String kp = toKernelPath(s);
+        try {
+            String canon = new File(kp).getCanonicalPath();
+            if (!isAllowedImageDir(canon)) return null;
+            return toDisplayPath(canon);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private Map<String, Object> updateDirsConfig(Map<String, Object> req) {
+        String action = JsonUtil.str(req, "action", "").trim().toLowerCase(Locale.ROOT);
+        synchronized (mDirsLock) {
+            String msg;
+            if ("reset".equals(action)) {
+                mImageDirs = new ArrayList<>(Arrays.asList(DEFAULT_IMAGE_DIRS));
+                mDefaultImageDir = "/sdcard/GhostPort";
+                mScanRecursive = true;
+                msg = "已恢复默认镜像目录列表";
+            } else if ("add".equals(action)) {
+                String raw = JsonUtil.str(req, "path", "");
+                String norm = normalizeUserDir(raw);
+                if (norm == null) {
+                    throw new IllegalArgumentException("目录路径无效或超出允许范围: " + raw);
+                }
+                File dir = new File(toKernelPath(norm));
+                if (!dir.exists()) {
+                    dir.mkdirs();
+                    if (dir.getAbsolutePath().startsWith("/data/media/0/")) {
+                        execQuiet("/system/bin/chown", "media_rw:media_rw", dir.getAbsolutePath());
+                        execQuiet("/system/bin/chmod", "0775", dir.getAbsolutePath());
+                    }
+                }
+                if (!dir.isDirectory()) {
+                    throw new IllegalArgumentException("路径不是文件夹: " + norm);
+                }
+                if (!mImageDirs.contains(norm)) {
+                    mImageDirs.add(0, norm);
+                }
+                if (JsonUtil.bool(req, "set_default", false)) {
+                    mDefaultImageDir = norm;
+                }
+                msg = "已添加目录: " + norm;
+            } else if ("remove".equals(action)) {
+                String raw = JsonUtil.str(req, "path", "");
+                String norm = normalizeUserDir(raw);
+                if (norm == null) norm = raw.trim();
+                mImageDirs.remove(norm);
+                if (mImageDirs.isEmpty()) {
+                    mImageDirs.add("/sdcard/GhostPort");
+                }
+                if (norm.equals(mDefaultImageDir)) {
+                    mDefaultImageDir = mImageDirs.get(0);
+                }
+                msg = "已移除目录: " + norm;
+            } else if ("set_default".equals(action)) {
+                String raw = JsonUtil.str(req, "path", "");
+                String norm = normalizeUserDir(raw);
+                if (norm == null) {
+                    throw new IllegalArgumentException("目录路径无效: " + raw);
+                }
+                if (!mImageDirs.contains(norm)) {
+                    mImageDirs.add(0, norm);
+                }
+                mDefaultImageDir = norm;
+                msg = "已设为默认目录: " + norm;
+            } else if ("set_recursive".equals(action)) {
+                mScanRecursive = JsonUtil.bool(req, "recursive", true);
+                msg = mScanRecursive ? "已开启子目录递归扫描" : "已关闭子目录扫描（仅扫所选目录）";
+            } else {
+                // Full replace
+                Object dirsObj = req.get("dirs");
+                if (dirsObj instanceof List) {
+                    List<String> next = new ArrayList<>();
+                    for (Object o : (List<?>) dirsObj) {
+                        if (o == null) continue;
+                        String norm = normalizeUserDir(String.valueOf(o));
+                        if (norm != null && !next.contains(norm)) next.add(norm);
+                    }
+                    if (next.isEmpty()) {
+                        throw new IllegalArgumentException("至少需要保留一个有效镜像目录");
+                    }
+                    mImageDirs = next;
+                }
+                if (req.containsKey("default_dir")) {
+                    String norm = normalizeUserDir(JsonUtil.str(req, "default_dir", ""));
+                    if (norm != null) {
+                        mDefaultImageDir = norm;
+                        if (!mImageDirs.contains(norm)) mImageDirs.add(0, norm);
+                    }
+                }
+                if (!mImageDirs.contains(mDefaultImageDir) && !mImageDirs.isEmpty()) {
+                    mDefaultImageDir = mImageDirs.get(0);
+                }
+                if (req.containsKey("recursive")) {
+                    mScanRecursive = JsonUtil.bool(req, "recursive", mScanRecursive);
+                }
+                msg = "已更新镜像目录配置";
+            }
+            saveDirsConfigLocked();
+            log("Updated dirs config: " + msg + " -> " + mImageDirs);
+            Map<String, Object> out = buildDirsConfigMap();
+            out.put("message", msg);
+            return out;
+        }
+    }
+
+    private Map<String, Object> browseDirectory(String rawPath) {
+        String norm = normalizeUserDir(rawPath == null || rawPath.isEmpty() ? "/sdcard" : rawPath);
+        if (norm == null) {
+            throw new IllegalArgumentException("目录不在允许浏览范围内: " + rawPath);
+        }
+        String kPath = toKernelPath(norm);
+        File dir = new File(kPath);
+        if (!dir.isDirectory()) {
+            throw new IllegalArgumentException("目录不存在: " + norm);
+        }
+
+        List<String> configuredSnapshot;
+        synchronized (mDirsLock) {
+            configuredSnapshot = new ArrayList<>(mImageDirs);
+        }
+
+        List<Map<String, Object>> subdirs = new ArrayList<>();
+        int curImgCount = 0;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File ch : children) {
+                String nm = ch.getName();
+                if (nm.startsWith(".")) continue;
+                if (ch.isFile()) {
+                    if (hasImageExtension(nm)) curImgCount++;
+                } else if (ch.isDirectory()) {
+                    if ("Android".equals(nm) && "/sdcard".equals(norm)) continue;
+                    String chDisp = toDisplayPath(ch.getAbsolutePath());
+                    Map<String, Object> dm = new LinkedHashMap<>();
+                    dm.put("name", nm);
+                    dm.put("path", chDisp);
+                    dm.put("image_count", countImmediateImages(ch));
+                    dm.put("configured", configuredSnapshot.contains(chDisp));
+                    subdirs.add(dm);
+                }
+            }
+        }
+
+        String parentDisp = null;
+        if (!"/sdcard".equals(norm) && !"/data/local/tmp".equals(norm)) {
+            File p = dir.getParentFile();
+            if (p != null) {
+                try {
+                    String pc = p.getCanonicalPath();
+                    if (isAllowedImageDir(pc)) parentDisp = toDisplayPath(pc);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("current", norm);
+        res.put("parent", parentDisp);
+        res.put("current_image_count", curImgCount);
+        res.put("current_configured", configuredSnapshot.contains(norm));
+        res.put("subdirs", subdirs);
+        return res;
+    }
+
+    private static boolean hasImageExtension(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        for (String ext : IMAGE_EXTS) {
+            if (lower.endsWith(ext)) return true;
+        }
+        return false;
+    }
+
+    private static int countImmediateImages(File dir) {
+        File[] list = dir.listFiles();
+        if (list == null) return 0;
+        int cnt = 0;
+        for (File f : list) {
+            if (f.isFile() && !f.getName().startsWith(".") && hasImageExtension(f.getName())) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    // ==================== Image Scanning, Creation & Formatting ====================
+
+    private List<Map<String, Object>> scanDiskImages(List<String> extraDirs) {
+        Map<String, LunSpec> mountedByPath = new LinkedHashMap<>();
+        for (LunSpec sp : getEffectiveActiveLuns()) {
+            mountedByPath.put(sp.kernelPath, sp);
+        }
+
+        List<String> dirs;
+        int maxDepth;
+        synchronized (mDirsLock) {
+            dirs = new ArrayList<>(mImageDirs);
+            maxDepth = mScanRecursive ? 2 : 0;
+        }
+        if (extraDirs != null) dirs.addAll(extraDirs);
+
+        Map<String, Map<String, Object>> dedup = new LinkedHashMap<>();
+        for (String d : dirs) {
+            String kDir = toKernelPath(d);
+            File dir = new File(kDir);
+            if (!dir.isDirectory()) continue;
+            scanDirRecursive(dir, 0, maxDepth, dedup, mountedByPath);
+        }
+
+        // Also include any currently mounted image even if outside configured dirs
+        for (LunSpec sp : mountedByPath.values()) {
+            if (!dedup.containsKey(sp.kernelPath)) {
+                File f = new File(sp.kernelPath);
+                dedup.put(sp.kernelPath, imageEntryMap(f, sp));
+            }
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>(dedup.values());
+        result.sort((a, b) -> {
+            int la = JsonUtil.numInt(a, "mounted_lun", 99);
+            int lb = JsonUtil.numInt(b, "mounted_lun", 99);
+            if (la != lb) return Integer.compare(la, lb);
+            return Long.compare(JsonUtil.numLong(b, "mtime", 0L), JsonUtil.numLong(a, "mtime", 0L));
+        });
+        return result;
+    }
+
+    private void scanDirRecursive(File dir, int depth, int maxDepth,
+                                  Map<String, Map<String, Object>> out,
+                                  Map<String, LunSpec> mountedByPath) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            String name = f.getName();
+            if (name.startsWith(".")) continue;
+            if (f.isDirectory()) {
+                if (depth < maxDepth && !"Android".equals(name)) {
+                    scanDirRecursive(f, depth + 1, maxDepth, out, mountedByPath);
+                }
+                continue;
+            }
+            if (!f.isFile() || !hasImageExtension(name)) continue;
+            try {
+                String canon = f.getCanonicalPath();
+                if (!out.containsKey(canon)) {
+                    out.put(canon, imageEntryMap(f, mountedByPath.get(canon)));
+                }
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static boolean[] probeImageSignature(File f) {
+        // returns [hasMbr, isOptical]
+        boolean hasMbr = false;
+        boolean isOptical = false;
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            if (len >= 512) {
+                byte[] mbr = new byte[512];
+                raf.readFully(mbr);
+                hasMbr = ((mbr[510] & 0xFF) == 0x55 && (mbr[511] & 0xFF) == 0xAA);
+            }
+            if (len >= 34816) {
+                // Inspect LBA 16..20 (offset 32768..43008) for ISO9660 CD001 or UDF BEA01/NSR02/NSR03
+                int probeLen = (int) Math.min(10240L, len - 32768L);
+                byte[] buf = new byte[probeLen];
+                raf.seek(32768L);
+                raf.readFully(buf);
+                for (int off = 0; off + 6 <= probeLen; off += 2048) {
+                    String sig = new String(buf, off + 1, 5, StandardCharsets.US_ASCII);
+                    if ("CD001".equals(sig) || "BEA01".equals(sig) || "NSR02".equals(sig) || "NSR03".equals(sig)) {
+                        isOptical = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new boolean[]{hasMbr, isOptical};
+    }
+
+    private Map<String, Object> imageEntryMap(File f, LunSpec mounted) {
+        String canon;
+        try { canon = f.getCanonicalPath(); } catch (IOException e) { canon = f.getAbsolutePath(); }
+        long size = f.length();
+        boolean isIso = f.getName().toLowerCase(Locale.ROOT).endsWith(".iso");
+        boolean[] sig = probeImageSignature(f);
+        boolean hasMbr = sig[0];
+        boolean isOptical = sig[1];
+        boolean exceedsCdromCap = size > KERNEL_CDROM_MAX_BYTES;
+        String recommendedMode = (isOptical && !hasMbr) ? "fat32" : "hdd";
+
+        File parentFile = f.getParentFile();
+        String dirDisp = parentFile != null ? toDisplayPath(parentFile.getAbsolutePath()) : "";
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", f.getName());
+        m.put("path", toDisplayPath(canon));
+        m.put("dir", dirDisp);
+        m.put("kernel_path", canon);
+        m.put("size", size);
+        m.put("mtime", f.lastModified());
+        m.put("is_iso", isIso);
+        m.put("has_mbr", hasMbr);
+        m.put("is_optical", isOptical);
+        m.put("exceeds_cdrom_cap", exceedsCdromCap);
+        m.put("recommended_mode", recommendedMode);
+        m.put("mounted_lun", mounted != null ? mounted.lun : -1);
+        m.put("mounted_mode", mounted != null ? mounted.driveMode : "");
+        m.put("mounted_cdrom", mounted != null && mounted.cdrom);
+        m.put("mounted_ro", mounted != null && mounted.ro);
+        return m;
+    }
+
+    private Map<String, Object> createDiskImage(String rawPath, long sizeMb, String fs, String label) {
+        if (sizeMb < 4 || sizeMb > 32768) {
+            throw new IllegalArgumentException("Image size must be between 4 MB and 32768 MB");
+        }
+        if (rawPath == null || rawPath.trim().isEmpty()) {
+            throw new IllegalArgumentException("File name or path is required");
+        }
+        String p = rawPath.trim();
+        if (!p.contains("/")) {
+            String defDir;
+            synchronized (mDirsLock) { defDir = mDefaultImageDir; }
+            p = defDir + "/" + p;
+        }
+        if (!p.toLowerCase(Locale.ROOT).endsWith(".img") && !p.toLowerCase(Locale.ROOT).endsWith(".raw")) {
+            p = p + ".img";
+        }
+        String kernelPath = toKernelPath(p);
+        File target = new File(kernelPath);
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+            if (parent.getAbsolutePath().startsWith("/data/media/0")) {
+                execQuiet("/system/bin/chown", "media_rw:media_rw", parent.getAbsolutePath());
+                execQuiet("/system/bin/chmod", "0775", parent.getAbsolutePath());
+            }
+        }
+        String canon;
+        try {
+            canon = target.getCanonicalPath();
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Invalid target path: " + rawPath);
+        }
+        if (!isAllowedImagePath(canon)) {
+            throw new IllegalArgumentException("Target path outside allowed directories");
+        }
+        if (target.exists()) {
+            throw new IllegalArgumentException("File already exists: " + toDisplayPath(canon));
+        }
+
+        String safeLabel = (label == null ? "GHOSTPORT" : label).replaceAll("[^A-Za-z0-9_\\-]", "").toUpperCase(Locale.ROOT);
+        if (safeLabel.isEmpty()) safeLabel = "GHOSTPORT";
+        if (safeLabel.length() > 11) safeLabel = safeLabel.substring(0, 11);
+
+        long bytes = sizeMb * 1024L * 1024L;
+        CmdRes tr = runCmd(20_000L, "/system/bin/truncate", "-s", String.valueOf(bytes), canon);
+        if (tr.code != 0) {
+            target.delete();
+            throw new RuntimeException("truncate failed: " + tr.out);
+        }
+
+        String actualFs = fs;
+        CmdRes fmt = new CmdRes(0, "raw");
+        if ("fat32".equals(fs) || "fat16".equals(fs) || "vfat".equals(fs)) {
+            String bits = ("fat16".equals(fs) || sizeMb < 34) ? "16" : "32";
+            actualFs = "fat" + bits;
+            CmdRes lo = runCmd(10_000L, "/system/bin/losetup", "-f", "--show", canon);
+            String loopDev = (lo.code == 0) ? lo.out.trim() : "";
+            if (!loopDev.startsWith("/dev/block/loop") && !loopDev.startsWith("/dev/loop")) {
+                // Fallback for toybox losetup without --show: find free loop manually
+                CmdRes lf = runCmd(5_000L, "/system/bin/losetup", "-f");
+                if (lf.code == 0 && lf.out.trim().startsWith("/dev/")) {
+                    loopDev = lf.out.trim();
+                    CmdRes la = runCmd(10_000L, "/system/bin/losetup", loopDev, canon);
+                    if (la.code != 0) loopDev = "";
+                }
+            }
+            if (!loopDev.isEmpty()) {
+                try {
+                    if ("32".equals(bits) && sizeMb < 260) {
+                        fmt = runCmd(30_000L, "/system/bin/newfs_msdos", "-F", "32", "-c", "1", "-L", safeLabel, loopDev);
+                    } else {
+                        fmt = runCmd(30_000L, "/system/bin/newfs_msdos", "-F", bits, "-L", safeLabel, loopDev);
+                    }
+                } finally {
+                    runCmd(5_000L, "/system/bin/losetup", "-d", loopDev);
+                }
+            } else {
+                long sectors = bytes / 512L;
+                fmt = runCmd(30_000L, "/system/bin/newfs_msdos", "-F", bits, "-S", "512",
+                        "-s", String.valueOf(sectors), "-h", "64", "-u", "32", "-L", safeLabel, canon);
+            }
+        } else if ("exfat".equals(fs)) {
+            fmt = runCmd(30_000L, "/system/bin/mkfs.exfat", "-L", safeLabel, canon);
+        } else if ("ext4".equals(fs)) {
+            fmt = runCmd(30_000L, "/system/bin/mke2fs", "-t", "ext4", "-F", "-L", safeLabel, canon);
+        } else if (!"raw".equals(fs)) {
+            target.delete();
+            throw new IllegalArgumentException("Unsupported filesystem: " + fs);
+        }
+
+        if (fmt.code != 0) {
+            target.delete();
+            throw new RuntimeException("Format (" + actualFs + ") failed: " + fmt.out);
+        }
+
+        if (canon.startsWith("/data/media/0/")) {
+            execQuiet("/system/bin/chown", "media_rw:media_rw", canon);
+            execQuiet("/system/bin/chmod", "0664", canon);
+        }
+        log("Created disk image " + canon + " (" + sizeMb + " MB, fs=" + actualFs + ", label=" + safeLabel + ")");
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("path", toDisplayPath(canon));
+        out.put("kernel_path", canon);
+        out.put("size_mb", sizeMb);
+        out.put("fs", actualFs);
+        out.put("label", safeLabel);
+        return out;
+    }
+
+    private void deleteDiskImage(String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            throw new IllegalArgumentException("Path required");
+        }
+        String kernelPath = toKernelPath(rawPath);
+        File target = new File(kernelPath);
+        String canon;
+        try {
+            canon = target.getCanonicalPath();
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Invalid path");
+        }
+        if (!isAllowedImagePath(canon)) {
+            throw new IllegalArgumentException("Path outside allowed directories");
+        }
+        for (LunSpec sp : getEffectiveActiveLuns()) {
+            if (canon.equals(sp.kernelPath)) {
+                throw new IllegalArgumentException("Image is currently mounted on LUN " + sp.lun + "; unmount first");
+            }
+        }
+        if (!target.exists() || !target.isFile()) {
+            throw new IllegalArgumentException("File not found");
+        }
+        if (!target.delete()) {
+            throw new RuntimeException("Failed to delete " + canon);
+        }
+        log("Deleted disk image " + canon);
+    }
+
+    // ==================== Charging Suspend Control ====================
+
+    private void setChargeSuspended(boolean suspend) {
+        String val = suspend ? "1" : "0";
+        if (new File(MCA_INPUT_SUSPEND).exists()) {
+            writeFileStrict(MCA_INPUT_SUSPEND, "ghostport buck " + val);
+            if (!suspend && isChargeSuspended()) {
+                // Clear any legacy usbdeck voter left over from pre-GhostPort versions
+                writeSilent(MCA_INPUT_SUSPEND, "usbdeck buck 0");
+            }
+            log("Set Xiaomi MCA input_suspend='ghostport buck " + val + "' (suspend_status=" + readTrim(MCA_SUSPEND_STATUS) + ")");
+            return;
+        }
+        for (String cand : new String[]{
+                "/sys/class/power_supply/battery/input_suspend",
+                "/sys/class/qcom-battery/input_suspend"
+        }) {
+            if (new File(cand).exists()) {
+                writeFileStrict(cand, val);
+                log("Set " + cand + "=" + val);
+                return;
+            }
+        }
+        throw new IllegalStateException("No supported charging suspend sysfs node found");
+    }
+
+    private boolean isChargeSuspended() {
+        if (new File(MCA_SUSPEND_STATUS).exists()) {
+            return "1".equals(readTrim(MCA_SUSPEND_STATUS));
+        }
+        for (String cand : new String[]{
+                "/sys/class/power_supply/battery/input_suspend",
+                "/sys/class/qcom-battery/input_suspend"
+        }) {
+            if (new File(cand).exists()) {
+                return "1".equals(readTrim(cand));
+            }
+        }
+        return false;
+    }
+
+    // ==================== Direct HAL & Framework Binder Helpers ====================
+
+    private boolean callHalSetFunctions(long halFuncs) {
+        try {
+            IBinder b = ServiceManager.getService(USB_GADGET_AIDL);
+            if (b == null) {
+                log("callHalSetFunctions: IUsbGadget service not found");
+                return false;
+            }
+            IUsbGadget gadget = IUsbGadget.Stub.asInterface(b);
+            CountDownLatch latch = new CountDownLatch(1);
+            final int[] cbStatus = new int[]{-99};
+            long txId = sHalTxId.incrementAndGet();
+
+            IUsbGadgetCallback cb = new IUsbGadgetCallback.Stub() {
+                @Override
+                public void setCurrentUsbFunctionsCb(long functions, int status, long transactionId) {
+                    cbStatus[0] = status;
+                    latch.countDown();
+                }
+
+                @Override
+                public void getCurrentUsbFunctionsCb(long functions, int status, long transactionId) {}
+
+                @Override
+                public void getUsbSpeedCb(int speed, long transactionId) {}
+
+                @Override
+                public void resetCb(int status, long transactionId) {}
+
+                @Override
+                public int getInterfaceVersion() { return 1; }
+
+                @Override
+                public String getInterfaceHash() {
+                    return "cb628c69682659911bca5c1d04042adba7f0de4b";
+                }
+            };
+
+            gadget.setCurrentUsbFunctions(halFuncs, cb, 2500L, txId);
+            boolean ok = latch.await(2800L, TimeUnit.MILLISECONDS);
+            log("HAL setCurrentUsbFunctions(" + halFuncs + ", tx=" + txId + ") waited=" + ok
+                    + " status=" + cbStatus[0] + " UDC=" + readTrim(GADGET_DIR + "/UDC"));
+            return ok && cbStatus[0] == 0;
+        } catch (Throwable t) {
+            log("callHalSetFunctions(" + halFuncs + ") error: " + t);
+            return false;
+        }
+    }
+
+    private IUsbManager getUsbService() {
+        IBinder b = ServiceManager.getService("usb");
+        return b != null ? IUsbManager.Stub.asInterface(b) : null;
+    }
+
+    private TetheringManager getTetheringManager() {
+        try {
+            return mContext.getSystemService(TetheringManager.class);
+        } catch (Throwable t) {
+            checkDeadSystem(t);
+            return null;
+        }
+    }
+
+    private long getCurrentFunctionsSafe() {
+        try {
+            IUsbManager mgr = getUsbService();
+            if (mgr != null) return mgr.getCurrentFunctions();
+        } catch (Throwable t) {
+            log("getCurrentFunctionsSafe error: " + t);
+            checkDeadSystem(t);
+        }
+        return FUNC_NONE;
+    }
+
+    private void setCurrentFunctionsSafe(long funcs) {
+        try {
+            IUsbManager mgr = getUsbService();
+            if (mgr != null) {
+                int op = sOpId.incrementAndGet();
+                mgr.setCurrentFunctions(funcs, op);
+                log("IUsbManager.setCurrentFunctions(" + funcs + " [" + funcsToName(funcs) + "], op=" + op + ")");
+            }
+        } catch (Throwable t) {
+            log("setCurrentFunctionsSafe(" + funcs + ") error: " + t);
+            checkDeadSystem(t);
+        }
+    }
+
+    private String detectCurrentAndroidMode() {
+        long f = getCurrentFunctionsSafe();
+        if ((f & FUNC_RNDIS) != 0 || isNetworkIfaceUp("rndis0")) return "rndis";
+        if ((f & FUNC_NCM) != 0 || isNetworkIfaceUp("ncm0")) return "ncm";
+        if ((f & FUNC_MTP) != 0) return "mtp";
+        if ((f & FUNC_PTP) != 0) return "ptp";
+        if ((f & FUNC_MIDI) != 0) return "midi";
+
+        for (String target : listConfigFunctionTargets()) {
+            if (target.contains("rndis") && isNetworkIfaceUp("rndis0")) return "rndis";
+            if (target.contains("ncm") && isNetworkIfaceUp("ncm0")) return "ncm";
+            if (target.contains("ptp")) return "ptp";
+            if (target.contains("midi")) return "midi";
+        }
+        return "charging";
+    }
+
+    private static String funcsToName(long f) {
+        if (f == 0L) return "charging(0)";
+        try {
+            Method m = UsbManager.class.getMethod("usbFunctionsToString", long.class);
+            Object r = m.invoke(null, f);
+            if (r != null) return r + "(" + f + ")";
+        } catch (Throwable ignored) {
+        }
+        List<String> names = new ArrayList<>();
+        if ((f & FUNC_MTP) != 0) names.add("mtp");
+        if ((f & FUNC_PTP) != 0) names.add("ptp");
+        if ((f & FUNC_RNDIS) != 0) names.add("rndis");
+        if ((f & FUNC_NCM) != 0) names.add("ncm");
+        if ((f & FUNC_MIDI) != 0) names.add("midi");
+        if ((f & FUNC_ADB) != 0) names.add("adb");
+        return (names.isEmpty() ? "custom" : String.join(",", names)) + "(" + f + ")";
+    }
+
+    // ==================== Popup, Screen & Cable Helpers ====================
+
+    private boolean isScreenUnlocked() {
+        try {
+            PowerManager pm = mContext.getSystemService(PowerManager.class);
+            KeyguardManager km = mContext.getSystemService(KeyguardManager.class);
+            boolean interactive = (pm == null) || pm.isInteractive();
+            boolean locked = (km != null) && km.isKeyguardLocked();
+            return interactive && !locked;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void launchUsbChooserActivity() {
+        try {
+            Intent intent = new Intent("android.intent.action.MAIN");
+            intent.setClassName("com.android.settings", "com.android.settings.Settings$UsbDetailsActivity");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            Object userCur = UserHandle.class.getMethod("of", int.class).invoke(null, -2);
+            Method m = Context.class.getMethod("startActivityAsUser", Intent.class, UserHandle.class);
+            m.invoke(mContext, intent, userCur);
+            log("Launched HyperOS USB chooser (Settings$UsbDetailsActivity) via startActivityAsUser");
+            return;
+        } catch (Throwable t) {
+            log("startActivityAsUser fallback to cmd activity: " + t);
+            checkDeadSystem(t);
+        }
+        execQuiet("/system/bin/cmd", "activity", "start-activity",
+                "--user", "current",
+                "-a", "android.intent.action.MAIN",
+                "-f", "0x10008000",
+                "-n", "com.android.settings/com.android.settings.Settings$UsbDetailsActivity");
+        log("Launched HyperOS USB chooser via cmd activity");
+    }
+
+    private boolean isPhysicalDeviceCableConnected() {
+        String dataRole = readTrim("/sys/class/typec/port0/data_role");
+        if (!dataRole.isEmpty() && !dataRole.contains("[device]")) {
+            return false;
+        }
+        String online = readTrim("/sys/class/power_supply/usb/online");
+        String present = readTrim("/sys/class/power_supply/usb/present");
+        return "1".equals(online) || "1".equals(present) || isAnyUsbPortConnected();
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean isAnyUsbPortConnected() {
+        try {
+            UsbManager um = mContext.getSystemService(UsbManager.class);
+            if (um != null) {
+                Method getPorts = UsbManager.class.getMethod("getPorts");
+                List<Object> ports = (List<Object>) getPorts.invoke(um);
+                if (ports != null) {
+                    for (Object p : ports) {
+                        Object st = p.getClass().getMethod("getStatus").invoke(p);
+                        if (st != null) {
+                            boolean conn = (Boolean) st.getClass().getMethod("isConnected").invoke(st);
+                            int role = (Integer) st.getClass().getMethod("getCurrentDataRole").invoke(st);
+                            if (conn && role == 2) return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    // ==================== HAL Signal & ConfigFS Helpers ====================
+
+    private void freezeGadgetHal() { sendSignalToHal(true); }
+
+    private void resumeGadgetHal() {
+        if (!"running".equals(SystemProperties.get("init.svc.vendor.usbgadget-hal", ""))) {
+            execQuiet("/system/bin/start", "vendor.usbgadget-hal");
+            sleepQuiet(200L);
+        }
+        sendSignalToHal(false);
+    }
+
+    private void sendSignalToHal(boolean stop) {
+        for (int pid : findPidsByName(HAL_PROC_NAME)) {
+            if (!sendPosixSignal(pid, stop ? "SIGSTOP" : "SIGCONT")) {
+                execQuiet("/system/bin/kill", stop ? "-STOP" : "-CONT", String.valueOf(pid));
+            }
+        }
+    }
+
+    private static boolean sendPosixSignal(int pid, String sigName) {
+        try {
+            Class<?> osConst = Class.forName("android.system.OsConstants");
+            int sig = osConst.getField(sigName).getInt(null);
+            Class<?> os = Class.forName("android.system.Os");
+            os.getMethod("kill", int.class, int.class).invoke(null, pid, sig);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static int findSinglePidByName(String procName) {
+        List<Integer> pids = findPidsByName(procName);
+        return pids.isEmpty() ? -1 : pids.get(0);
+    }
+
+    private static List<Integer> findPidsByName(String procName) {
+        List<Integer> result = new ArrayList<>();
+        File[] dirs = new File("/proc").listFiles();
+        if (dirs == null) return result;
+        for (File d : dirs) {
+            String name = d.getName();
+            if (name.isEmpty() || name.charAt(0) < '0' || name.charAt(0) > '9') continue;
+            try {
+                byte[] raw = Files.readAllBytes(Paths.get(d.getAbsolutePath(), "cmdline"));
+                if (raw.length == 0) continue;
+                int end = 0;
+                while (end < raw.length && raw[end] != 0) end++;
+                String arg0 = new String(raw, 0, end, StandardCharsets.UTF_8);
+                if (arg0.equals(procName) || arg0.endsWith("/" + procName)) {
+                    result.add(Integer.parseInt(name));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Finds running ghostport-engine PIDs filtered strictly by role:
+     * hidMode=true  -> ONLY processes with "--hid-mode" or "/dev/usb-ffs/gphid" in cmdline
+     * hidMode=false -> ONLY storage processes (without "--hid-mode", plus legacy usbdeck-dvd)
+     */
+    private static List<Integer> findEnginePids(boolean hidMode) {
+        List<Integer> result = new ArrayList<>();
+        File[] dirs = new File("/proc").listFiles();
+        if (dirs == null) return result;
+        for (File d : dirs) {
+            String name = d.getName();
+            if (name.isEmpty() || name.charAt(0) < '0' || name.charAt(0) > '9') continue;
+            try {
+                byte[] raw = Files.readAllBytes(Paths.get(d.getAbsolutePath(), "cmdline"));
+                if (raw.length == 0) continue;
+                int end = 0;
+                while (end < raw.length && raw[end] != 0) end++;
+                String arg0 = new String(raw, 0, end, StandardCharsets.UTF_8);
+                boolean isGhostEngine = arg0.equals("ghostport-engine") || arg0.endsWith("/ghostport-engine");
+                boolean isLegacyStorage = !hidMode && (arg0.equals("usbdeck-dvd") || arg0.endsWith("/usbdeck-dvd"));
+                if (!isGhostEngine && !isLegacyStorage) continue;
+                if (isLegacyStorage) {
+                    result.add(Integer.parseInt(name));
+                    continue;
+                }
+                // Parse remaining NUL-separated arguments to distinguish HID vs Storage instance
+                boolean hasHidFlag = false;
+                int pos = end + 1;
+                while (pos < raw.length) {
+                    int next = pos;
+                    while (next < raw.length && raw[next] != 0) next++;
+                    if (next > pos) {
+                        String arg = new String(raw, pos, next - pos, StandardCharsets.UTF_8);
+                        if ("--hid-mode".equals(arg) || arg.startsWith("--hid-mode=") || FFS_HID_MNT_DIR.equals(arg)) {
+                            hasHidFlag = true;
+                            break;
+                        }
+                    }
+                    pos = next + 1;
+                }
+                if (hasHidFlag == hidMode) {
+                    result.add(Integer.parseInt(name));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return result;
+    }
+
+    private static boolean isAdbReady() {
+        return "running".equals(SystemProperties.get("init.svc.adbd", ""))
+                && new File("/dev/usb-ffs/adb/ep1").exists();
+    }
+
+    private static boolean isMassStorageLinked() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("mass_storage")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isFfsStorageLinked() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ffs.ghostport") || t.contains("ffs.usbdeck")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isStorageFunctionLinked() {
+        return isMassStorageLinked() || isFfsStorageLinked();
+    }
+
+    private List<LunSpec> getEffectiveActiveLuns() {
+        if (mVirtualDriveActive && ("ghostport_go".equals(mActiveEngine) || "go_v5".equals(mActiveEngine) || "ffs_dvd".equals(mActiveEngine)) && !mActiveLuns.isEmpty()) {
+            return new ArrayList<>(mActiveLuns);
+        }
+        return readKernelActiveLuns();
+    }
+
+    private static boolean isFfsHidLinked() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ffs.gphid")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isKernelHidLinked() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("hid.")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isHidLinked() {
+        return isKernelHidLinked() || isFfsHidLinked();
+    }
+
+    private static void removeHidLinksOnly() {
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(Paths.get(CONFIG_DIR))) {
+            for (Path p : ds) {
+                if (Files.isSymbolicLink(p)) {
+                    String target = Files.readSymbolicLink(p).toString();
+                    if (target.contains("hid.") || target.contains("ffs.gphid")) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isAdbLinkedInConfig() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ffs.adb")) return true;
+        }
+        return false;
+    }
+
+    private static List<String> listConfigFunctionTargets() {
+        List<String> out = new ArrayList<>();
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(Paths.get(CONFIG_DIR))) {
+            for (Path p : ds) {
+                if (Files.isSymbolicLink(p)) {
+                    try { out.add(Files.readSymbolicLink(p).toString()); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static void clearConfigFunctionLinks() {
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(Paths.get(CONFIG_DIR))) {
+            for (Path p : ds) {
+                String nm = p.getFileName().toString();
+                if (Files.isSymbolicLink(p) || nm.startsWith("function") || (nm.startsWith("f") && !nm.equals("strings"))) {
+                    if (!Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("clearConfigFunctionLinks note: " + t);
+        }
+    }
+
+    private static void removeStorageLinksOnly() {
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(Paths.get(CONFIG_DIR))) {
+            for (Path p : ds) {
+                if (Files.isSymbolicLink(p)) {
+                    String target = Files.readSymbolicLink(p).toString();
+                    if (target.contains("mass_storage") || target.contains("ffs.ghostport") || target.contains("ffs.usbdeck")) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String findFreeConfigSlot() {
+        for (int i = 0; i < 16; i++) {
+            String name = "function" + i;
+            if (!Files.exists(Paths.get(CONFIG_DIR, name), LinkOption.NOFOLLOW_LINKS)) {
+                return name;
+            }
+        }
+        return "function_gp_" + (SystemClock.elapsedRealtime() % 10000L);
+    }
+
+    private static String getUsbController() {
+        for (String prop : new String[]{"sys.usb.controller", "vendor.usb.controller", "ro.boot.usbcontroller"}) {
+            String v = SystemProperties.get(prop, "").trim();
+            if (!v.isEmpty()) return v;
+        }
+        String[] list = new File("/sys/class/udc").list();
+        if (list != null && list.length > 0) return list[0].trim();
+        return "a600000.dwc3";
+    }
+
+    private static void saveOriginalSerialIfNeeded() {
+        String cur = readTrim(GADGET_DIR + "/strings/0x409/serialnumber");
+        if (!Files.exists(Paths.get(SAVED_SERIAL_PATH)) && !cur.isEmpty() && cur.length() < 12) {
+            writeFileText(SAVED_SERIAL_PATH, cur);
+        }
+    }
+
+    private static String buildBotSerial() {
+        saveOriginalSerialIfNeeded();
+        String base = readTrim(SAVED_SERIAL_PATH);
+        if (base.isEmpty()) base = readTrim(GADGET_DIR + "/strings/0x409/serialnumber");
+        StringBuilder hex = new StringBuilder();
+        for (int i = 0; i < base.length(); i++) {
+            char c = Character.toUpperCase(base.charAt(i));
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) hex.append(c);
+        }
+        while (hex.length() < 12) hex.insert(0, '0');
+        return hex.length() > 12 ? hex.substring(hex.length() - 12) : hex.toString();
+    }
+
+    private static boolean isNetworkIfaceUp(String iface) {
+        Path flagsPath = Paths.get("/sys/class/net", iface, "flags");
+        if (!Files.exists(flagsPath)) return false;
+        String hex = readTrim(flagsPath.toString());
+        try {
+            if (hex.startsWith("0x") || hex.startsWith("0X")) {
+                return (Long.parseLong(hex.substring(2), 16) & 1L) != 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    private static String getIfaceIpv4(String iface) {
+        try {
+            NetworkInterface ni = NetworkInterface.getByName(iface);
+            if (ni == null) return "";
+            Enumeration<InetAddress> addrs = ni.getInetAddresses();
+            while (addrs.hasMoreElements()) {
+                InetAddress a = addrs.nextElement();
+                String host = a.getHostAddress();
+                if (host != null && !host.contains(":") && !a.isLoopbackAddress()) {
+                    return host;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private static void bringIfaceDownQuiet(String iface) {
+        if (Files.exists(Paths.get("/sys/class/net", iface))) {
+            execQuiet("/system/bin/ip", "link", "set", iface, "down");
+        }
+    }
+
+    // ==================== Status Builder ====================
+
+    private Map<String, Object> buildStatusMap() {
+        long funcs = getCurrentFunctionsSafe();
+        List<Integer> halPids = findPidsByName(HAL_PROC_NAME);
+        StringBuilder halStates = new StringBuilder();
+        for (int pid : halPids) {
+            String st = "";
+            for (String line : readTrim("/proc/" + pid + "/status").split("\n")) {
+                if (line.startsWith("State:")) { st = line.substring(6).trim(); break; }
+            }
+            if (halStates.length() > 0) halStates.append(" ");
+            halStates.append(pid).append("(").append(st).append(")");
+        }
+
+        List<LunSpec> activeLuns = getEffectiveActiveLuns();
+        List<Map<String, Object>> lunList = new ArrayList<>();
+        for (LunSpec sp : activeLuns) {
+            Map<String, Object> lm = new LinkedHashMap<>();
+            lm.put("lun", sp.lun);
+            lm.put("path", sp.displayPath);
+            lm.put("kernel_path", sp.kernelPath);
+            lm.put("name", new File(sp.kernelPath).getName());
+            lm.put("size", new File(sp.kernelPath).length());
+            lm.put("drive_mode", sp.driveMode);
+            lm.put("cdrom", sp.cdrom);
+            lm.put("ro", sp.ro);
+            lunList.add(lm);
+        }
+
+        boolean mscLinked = isStorageFunctionLinked();
+        boolean ffsStorageLinked = isFfsStorageLinked();
+        boolean hidLinked = isHidLinked();
+        String effectiveHidMode = mHidActive ? mHidMode : "none";
+        int hidStreamPort = (mHidActive && ("ptp".equals(mHidMode) || "apple".equals(mHidMode)))
+                ? HID_TOUCH_STREAM_PORT : HID_STREAM_PORT;
+        String modeName;
+        if (mscLinked && !activeLuns.isEmpty()) {
+            String base = "composite".equals(mMountStrategy) ? "composite_msc" : "bootable_msc";
+            modeName = hidLinked ? (base + "+hid") : base;
+        } else if (hidLinked) {
+            modeName = mHidComposite ? "composite_hid" : "hid";
+        } else if ((funcs & FUNC_RNDIS) != 0) {
+            modeName = "rndis";
+        } else if ((funcs & FUNC_NCM) != 0) {
+            modeName = "ncm";
+        } else if ((funcs & FUNC_MTP) != 0) {
+            modeName = "mtp";
+        } else if ((funcs & FUNC_PTP) != 0) {
+            modeName = "ptp";
+        } else {
+            modeName = "charging";
+        }
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("version", VERSION);
+        m.put("active_mode", modeName);
+        m.put("udc", readTrim(GADGET_DIR + "/UDC"));
+        m.put("kernel_state", readTrim("/sys/class/android_usb/android0/state"));
+        m.put("data_role", readTrim("/sys/class/typec/port0/data_role"));
+        m.put("power_role", readTrim("/sys/class/typec/port0/power_role"));
+        m.put("vbus_online", "1".equals(readTrim("/sys/class/power_supply/usb/online")));
+        m.put("vbus_present", "1".equals(readTrim("/sys/class/power_supply/usb/present")));
+        m.put("usb_funcs", funcsToName(funcs));
+        m.put("usb_funcs_raw", funcs);
+        m.put("configfs_links", listConfigFunctionTargets());
+        m.put("vid", readTrim(GADGET_DIR + "/idVendor"));
+        m.put("pid", readTrim(GADGET_DIR + "/idProduct"));
+        m.put("speed", readTrim(GADGET_DIR + "/max_speed"));
+        m.put("os_desc_use", readTrim(OS_DESC_DIR + "/use"));
+        m.put("os_desc_linked", Files.exists(Paths.get(OS_DESC_LINK), LinkOption.NOFOLLOW_LINKS));
+        m.put("mount_active", mscLinked && !activeLuns.isEmpty());
+        m.put("mount_strategy", mMountStrategy);
+        m.put("usb_speed", mUsbSpeed);
+        m.put("storage_engine", ffsStorageLinked ? "ghostport_go" : (isMassStorageLinked() ? "kernel_msc" : "none"));
+        boolean storageEngineAlive = mFfsStorageProc != null && mFfsStorageProc.isAlive();
+        boolean hidEngineAlive = mFfsHidProc != null && mFfsHidProc.isAlive();
+        m.put("engine_alive", storageEngineAlive);
+        m.put("dvd_engine_alive", storageEngineAlive);
+        m.put("hid_engine_alive", hidEngineAlive);
+        m.put("max_luns", MAX_LUNS);
+        m.put("luns", lunList);
+        synchronized (mDirsLock) {
+            m.put("image_dirs", new ArrayList<>(mImageDirs));
+            m.put("default_image_dir", mDefaultImageDir);
+            m.put("scan_recursive", mScanRecursive);
+        }
+        m.put("hid_active", hidLinked);
+        m.put("hid_mode", effectiveHidMode);
+        m.put("hid_composite", mHidComposite);
+        m.put("hid_stream_port", hidStreamPort);
+        m.put("hid_kbd_dev", hidLinked ? mHid.getKbdDevPath() : "");
+        m.put("hid_mouse_dev", (hidLinked && "mouse".equals(effectiveHidMode)) ? mHid.getMouseDevPath() : "");
+        m.put("rndis_exists", Files.exists(Paths.get("/sys/class/net/rndis0")));
+        m.put("rndis_up", isNetworkIfaceUp("rndis0"));
+        m.put("rndis_ip", getIfaceIpv4("rndis0"));
+        m.put("ncm_exists", Files.exists(Paths.get("/sys/class/net/ncm0")));
+        m.put("ncm_up", isNetworkIfaceUp("ncm0"));
+        m.put("ncm_ip", getIfaceIpv4("ncm0"));
+        m.put("adb_ready", isAdbReady());
+        m.put("adbd_state", SystemProperties.get("init.svc.adbd", ""));
+        m.put("hal_state", halStates.length() == 0 ? "NOT RUNNING" : halStates.toString());
+        m.put("charge_suspended", isChargeSuspended());
+        m.put("battery_status", readTrim("/sys/class/power_supply/battery/status"));
+        m.put("battery_pct", readTrim("/sys/class/power_supply/battery/capacity"));
+        m.put("daemon_pid", getMyPid());
+        m.put("system_server_pid", findSinglePidByName("system_server"));
+        m.put("sys_usb_state", SystemProperties.get("sys.usb.state", ""));
+        m.put("sys_usb_config", SystemProperties.get("sys.usb.config", ""));
+        return m;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void printStatusFormatted(Map<String, Object> m) {
+        System.out.println("=== GhostPort v" + JsonUtil.str(m, "version", VERSION) + " Unified Controller Status ===");
+        System.out.println("Active Mode      : " + JsonUtil.str(m, "active_mode", ""));
+        System.out.println("UDC              : [" + JsonUtil.str(m, "udc", "") + "]");
+        System.out.println("Kernel USB State : " + JsonUtil.str(m, "kernel_state", ""));
+        System.out.println("Type-C Role      : data=" + JsonUtil.str(m, "data_role", "")
+                + " | power=" + JsonUtil.str(m, "power_role", ""));
+        System.out.println("VBUS             : online=" + (JsonUtil.bool(m, "vbus_online", false) ? 1 : 0)
+                + " present=" + (JsonUtil.bool(m, "vbus_present", false) ? 1 : 0));
+        System.out.println("UsbManager Funcs : " + JsonUtil.str(m, "usb_funcs", ""));
+        System.out.println("ConfigFS b.1     : " + m.get("configfs_links"));
+        System.out.println("VID:PID / Speed  : " + JsonUtil.str(m, "vid", "") + ":"
+                + JsonUtil.str(m, "pid", "") + " (" + JsonUtil.str(m, "speed", "") + ")");
+        System.out.println("OS Desc          : use=" + JsonUtil.str(m, "os_desc_use", "")
+                + " b.1_linked=" + JsonUtil.bool(m, "os_desc_linked", false));
+        List<Object> luns = (m.get("luns") instanceof List) ? (List<Object>) m.get("luns") : Collections.emptyList();
+        if (luns.isEmpty()) {
+            System.out.println("Virtual Drives   : none (0/" + JsonUtil.numInt(m, "max_luns", MAX_LUNS) + " LUNs)");
+        } else {
+            System.out.println("Virtual Drives   : " + luns.size() + " mounted [strategy=" + JsonUtil.str(m, "mount_strategy", "pure")
+                    + ", speed=" + JsonUtil.str(m, "usb_speed", "hs")
+                    + ", engine=" + JsonUtil.str(m, "storage_engine", "ghostport_go") + "]");
+            for (Object o : luns) {
+                if (o instanceof Map) {
+                    Map<String, Object> lm = (Map<String, Object>) o;
+                    System.out.println("  - lun." + JsonUtil.numInt(lm, "lun", 0)
+                            + ": file=[" + JsonUtil.str(lm, "path", "") + "]"
+                            + " mode=" + JsonUtil.str(lm, "drive_mode", JsonUtil.bool(lm, "cdrom", false) ? "dvd" : "hdd")
+                            + " ro=" + (JsonUtil.bool(lm, "ro", false) ? 1 : 0));
+                }
+            }
+        }
+        System.out.println("rndis0           : exists=" + JsonUtil.bool(m, "rndis_exists", false)
+                + " up=" + JsonUtil.bool(m, "rndis_up", false)
+                + (JsonUtil.str(m, "rndis_ip", "").isEmpty() ? "" : " ip=" + JsonUtil.str(m, "rndis_ip", "")));
+        System.out.println("ncm0             : exists=" + JsonUtil.bool(m, "ncm_exists", false)
+                + " up=" + JsonUtil.bool(m, "ncm_up", false)
+                + (JsonUtil.str(m, "ncm_ip", "").isEmpty() ? "" : " ip=" + JsonUtil.str(m, "ncm_ip", "")));
+        String hidModeStr = JsonUtil.str(m, "hid_mode", "none");
+        System.out.println("USB HID Input    : active=" + JsonUtil.bool(m, "hid_active", false)
+                + " mode=" + hidModeStr
+                + (JsonUtil.bool(m, "hid_active", false)
+                ? (" port=" + JsonUtil.numInt(m, "hid_stream_port", HID_STREAM_PORT)
+                + " kbd=" + JsonUtil.str(m, "hid_kbd_dev", "?")
+                + ("mouse".equals(hidModeStr) ? (" mouse=" + JsonUtil.str(m, "hid_mouse_dev", "?")) : "")) : ""));
+        System.out.println("Charging         : " + (JsonUtil.bool(m, "charge_suspended", false) ? "SUSPENDED" : "ENABLED")
+                + " (battery=" + JsonUtil.str(m, "battery_status", "") + " " + JsonUtil.str(m, "battery_pct", "") + "%)");
+        System.out.println("ADB Ready        : " + JsonUtil.bool(m, "adb_ready", false)
+                + " (adbd=" + JsonUtil.str(m, "adbd_state", "") + ")");
+        System.out.println("Gadget HAL       : " + JsonUtil.str(m, "hal_state", ""));
+        System.out.println("Daemon / SysSrv  : daemon=" + JsonUtil.numInt(m, "daemon_pid", -1)
+                + " system_server=" + JsonUtil.numInt(m, "system_server_pid", -1));
+        System.out.println("Props            : sys.usb.state=" + JsonUtil.str(m, "sys_usb_state", "")
+                + " sys.usb.config=" + JsonUtil.str(m, "sys_usb_config", ""));
+    }
+
+    // ==================== CLI Mode (Prefers Live Daemon RPC -> Single Source of Truth) ====================
+
+    private int runCli(String[] args) {
+        String cmd = args[0].trim().toLowerCase(Locale.ROOT);
+        boolean wantJson = false;
+        for (String a : args) {
+            if ("--json".equals(a)) wantJson = true;
+        }
+
+        if ("help".equals(cmd) || "-h".equals(cmd) || "--help".equals(cmd)) {
+            printUsage();
+            return 0;
+        }
+
+        // Try live daemon RPC first so CLI & Android App share exact state
+        String token = readTrim(ROOT_TOKEN_PATH);
+        if (!token.isEmpty()) {
+            try {
+                Integer rpcCode = tryCliViaRpc(args, cmd, wantJson, token);
+                if (rpcCode != null) return rpcCode;
+            } catch (Throwable t) {
+                log("CLI RPC fallback to direct mode: " + t);
+            }
+        }
+
+        // Offline fallback if daemon is not up yet
+        initAndroidContext();
+        switch (cmd) {
+            case "status": {
+                Map<String, Object> m = buildStatusMap();
+                if (wantJson) System.out.println(JsonUtil.stringify(m));
+                else printStatusFormatted(m);
+                return 0;
+            }
+            case "popup":
+                launchUsbChooserActivity();
+                System.out.println("Launched HyperOS USB options dialog.");
+                return 0;
+            case "charging":
+            case "none":
+            case "mtp":
+            case "ptp":
+            case "rndis":
+            case "ncm":
+                switchAndroidModeDirect("none".equals(cmd) ? "charging" : cmd);
+                printStatusFormatted(buildStatusMap());
+                return 0;
+            case "heal":
+                System.out.println(recoverBrokenAndroidGadgetIfNeeded("cli_heal"));
+                printStatusFormatted(buildStatusMap());
+                return 0;
+            case "charge":
+                return handleChargeDirect(args);
+            case "mkimg":
+                return handleMkimgDirect(args);
+            default:
+                printUsage();
+                return 1;
+        }
+    }
+
+    private Integer tryCliViaRpc(String[] args, String cmd, boolean wantJson, String token) throws IOException {
+        String base = "http://127.0.0.1:" + RPC_PORT;
+        JsonUtil.HttpReply reply;
+        switch (cmd) {
+            case "status":
+                reply = JsonUtil.request("GET", base + "/api/status", token, null, 8000);
+                break;
+            case "charging":
+            case "none":
+            case "mtp":
+            case "ptp":
+            case "rndis":
+            case "ncm": {
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("mode", "none".equals(cmd) ? "charging" : cmd);
+                reply = JsonUtil.request("POST", base + "/api/mode", token, JsonUtil.stringify(req), 12000);
+                break;
+            }
+            case "mount": {
+                if (args.length < 2) { printUsage(); return 1; }
+                String path = args[1];
+                int lun = 0;
+                String driveMode = "auto";
+                Boolean roOverride = null;
+                String strategy = "pure";
+                String usbSpeed = "hs";
+                String engine = "auto";
+                boolean append = false;
+                for (int i = 2; i < args.length; i++) {
+                    String a = args[i];
+                    if ("--lun".equals(a) && i + 1 < args.length) lun = Integer.parseInt(args[++i]);
+                    else if ("--fat32".equals(a) || "--vfat".equals(a)) { driveMode = "fat32"; roOverride = true; }
+                    else if ("--cdrom".equals(a) || "--dvd".equals(a)) { driveMode = "dvd"; roOverride = true; }
+                    else if ("--disk".equals(a) || "--hdd".equals(a)) { driveMode = "hdd"; }
+                    else if ("--rw".equals(a)) { roOverride = false; if ("auto".equals(driveMode)) driveMode = "hdd"; }
+                    else if ("--ro".equals(a)) { roOverride = true; }
+                    else if ("--usb2".equals(a) || "--hs".equals(a)) { usbSpeed = "hs"; }
+                    else if ("--usb3".equals(a) || "--ss".equals(a)) { usbSpeed = "ss"; }
+                    else if ("--kernel".equals(a)) { engine = "kernel"; }
+                    else if ("--go".equals(a)) { engine = "ghostport_go"; }
+                    else if ("--composite".equals(a)) { strategy = "composite"; }
+                    else if ("--pure".equals(a)) { strategy = "pure"; }
+                    else if ("--append".equals(a)) { append = true; }
+                    else if ("--replace".equals(a)) { append = false; }
+                }
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("path", path);
+                req.put("lun", lun);
+                req.put("drive_mode", driveMode);
+                if (roOverride != null) req.put("ro", roOverride);
+                req.put("strategy", strategy);
+                req.put("usb_speed", usbSpeed);
+                req.put("engine", engine);
+                req.put("append", append);
+                reply = JsonUtil.request("POST", base + "/api/mount", token, JsonUtil.stringify(req), 15000);
+                break;
+            }
+            case "dirs": {
+                if (args.length < 2 || "list".equalsIgnoreCase(args[1])) {
+                    reply = JsonUtil.request("GET", base + "/api/dirs", token, null, 8000);
+                } else {
+                    String sub = args[1].trim().toLowerCase(Locale.ROOT);
+                    Map<String, Object> req = new LinkedHashMap<>();
+                    if ("add".equals(sub) && args.length >= 3) {
+                        req.put("action", "add");
+                        req.put("path", args[2]);
+                    } else if (("rm".equals(sub) || "remove".equals(sub)) && args.length >= 3) {
+                        req.put("action", "remove");
+                        req.put("path", args[2]);
+                    } else if ("default".equals(sub) && args.length >= 3) {
+                        req.put("action", "set_default");
+                        req.put("path", args[2]);
+                    } else if ("reset".equals(sub)) {
+                        req.put("action", "reset");
+                    } else {
+                        System.out.println("Usage: ghostport dirs [list|add <path>|rm <path>|default <path>|reset]");
+                        return 1;
+                    }
+                    reply = JsonUtil.request("POST", base + "/api/dirs", token, JsonUtil.stringify(req), 8000);
+                }
+                System.out.println(reply.body);
+                return reply.code == 200 ? 0 : 1;
+            }
+            case "unmount":
+            case "eject": {
+                int lun = -1;
+                if (args.length >= 2 && !"all".equalsIgnoreCase(args[1]) && !"--json".equals(args[1])) {
+                    lun = Integer.parseInt(args[1]);
+                }
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("lun", lun);
+                reply = JsonUtil.request("POST", base + "/api/unmount", token, JsonUtil.stringify(req), 15000);
+                break;
+            }
+            case "luns": {
+                reply = JsonUtil.request("GET", base + "/api/status", token, null, 8000);
+                break;
+            }
+            case "images": {
+                reply = JsonUtil.request("POST", base + "/api/images/list", token, "{}", 8000);
+                if (reply.code == 200) {
+                    System.out.println(reply.body);
+                    return 0;
+                }
+                System.err.println(reply.body);
+                return 1;
+            }
+            case "mkimg": {
+                if (args.length < 3) {
+                    System.out.println("Usage: ghostport mkimg <name_or_path> <size_mb> [fat32|fat16|exfat|ext4|raw] [label]");
+                    return 1;
+                }
+                Map<String, Object> req = new LinkedHashMap<>();
+                req.put("path", args[1]);
+                req.put("size_mb", Long.parseLong(args[2]));
+                req.put("fs", args.length >= 4 ? args[3] : "fat32");
+                req.put("label", args.length >= 5 ? args[4] : "GHOSTPORT");
+                reply = JsonUtil.request("POST", base + "/api/images/create", token, JsonUtil.stringify(req), 60000);
+                System.out.println(reply.body);
+                return reply.code == 200 ? 0 : 1;
+            }
+            case "charge": {
+                if (args.length < 2 || "status".equalsIgnoreCase(args[1])) {
+                    reply = JsonUtil.request("GET", base + "/api/status", token, null, 8000);
+                } else {
+                    boolean suspend = "off".equalsIgnoreCase(args[1]) || "suspend".equalsIgnoreCase(args[1]) || "0".equals(args[1]);
+                    Map<String, Object> req = new LinkedHashMap<>();
+                    req.put("suspend", suspend);
+                    reply = JsonUtil.request("POST", base + "/api/charge", token, JsonUtil.stringify(req), 8000);
+                }
+                break;
+            }
+            case "popup":
+                reply = JsonUtil.request("POST", base + "/api/popup", token, "{}", 8000);
+                if (reply.code == 200) {
+                    System.out.println("Launched HyperOS USB options dialog.");
+                    return 0;
+                }
+                System.err.println(reply.body);
+                return 1;
+            case "heal":
+                reply = JsonUtil.request("POST", base + "/api/heal", token, "{}", 12000);
+                break;
+            case "hid":
+                return tryHidCliViaRpc(args, base, token, wantJson);
+            default:
+                printUsage();
+                return 1;
+        }
+
+        if (reply.code != 200) {
+            System.err.println("Error (" + reply.code + "): " + reply.body);
+            return 1;
+        }
+        if (wantJson) {
+            System.out.println(reply.body);
+        } else {
+            Map<String, Object> map = JsonUtil.parseObject(reply.body);
+            if (map.containsKey("message")) {
+                System.out.println(JsonUtil.str(map, "message", ""));
+            }
+            printStatusFormatted(map);
+        }
+        return 0;
+    }
+
+    private int handleChargeDirect(String[] args) {
+        if (args.length >= 2 && !"status".equalsIgnoreCase(args[1])) {
+            boolean suspend = "off".equalsIgnoreCase(args[1]) || "suspend".equalsIgnoreCase(args[1]) || "0".equals(args[1]);
+            setChargeSuspended(suspend);
+        }
+        printStatusFormatted(buildStatusMap());
+        return 0;
+    }
+
+    private int handleMkimgDirect(String[] args) {
+        if (args.length < 3) {
+            System.out.println("Usage: ghostport mkimg <name_or_path> <size_mb> [fat32|fat16|exfat|ext4|raw] [label]");
+            return 1;
+        }
+        Map<String, Object> res = createDiskImage(args[1], Long.parseLong(args[2]),
+                args.length >= 4 ? args[3] : "fat32", args.length >= 5 ? args[4] : "GHOSTPORT");
+        System.out.println(JsonUtil.stringify(res));
+        return 0;
+    }
+
+    private Integer tryHidCliViaRpc(String[] args, String base, String token, boolean wantJson) throws IOException {
+        if (args.length < 2) {
+            printUsage();
+            return 1;
+        }
+        String sub = args[1].trim().toLowerCase(Locale.ROOT);
+        JsonUtil.HttpReply reply;
+        if ("on".equals(sub) || "enable".equals(sub) || "off".equals(sub) || "disable".equals(sub)) {
+            boolean enable = "on".equals(sub) || "enable".equals(sub);
+            boolean composite = false;
+            String mode = "ptp";
+            for (int i = 2; i < args.length; i++) {
+                String a = args[i].trim().toLowerCase(Locale.ROOT);
+                if ("--composite".equals(a)) composite = true;
+                else if ("--ptp".equals(a) || "ptp".equals(a)) mode = "ptp";
+                else if ("--apple".equals(a) || "apple".equals(a)) mode = "apple";
+                else if ("--mouse".equals(a) || "mouse".equals(a)) mode = "mouse";
+                else if ("--mode".equals(a) && i + 1 < args.length) mode = normalizeHidMode(args[++i]);
+            }
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("enable", enable);
+            req.put("mode", mode);
+            req.put("composite", composite);
+            reply = JsonUtil.request("POST", base + "/api/hid/enable", token, JsonUtil.stringify(req), 12000);
+            if (reply.code != 200) { System.err.println(reply.body); return 1; }
+            if (wantJson) System.out.println(reply.body);
+            else printStatusFormatted(JsonUtil.parseObject(reply.body));
+            return 0;
+        } else if ("key".equals(sub)) {
+            if (args.length < 3) { System.out.println("Usage: ghostport hid key <combo> [--hold <ms>]"); return 1; }
+            int holdMs = 0;
+            for (int i = 3; i < args.length; i++) {
+                if ("--hold".equals(args[i]) && i + 1 < args.length) holdMs = Integer.parseInt(args[++i]);
+            }
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("key", args[2]);
+            req.put("hold_ms", holdMs);
+            reply = JsonUtil.request("POST", base + "/api/hid/key", token, JsonUtil.stringify(req), 10000);
+            System.out.println(reply.body);
+            return reply.code == 200 ? 0 : 1;
+        } else if ("type".equals(sub)) {
+            if (args.length < 3) { System.out.println("Usage: ghostport hid type <text>"); return 1; }
+            String text = args[2].replace("\\n", "\n").replace("\\t", "\t");
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("text", text);
+            req.put("delay_ms", 10);
+            reply = JsonUtil.request("POST", base + "/api/hid/type", token, JsonUtil.stringify(req), 30000);
+            System.out.println(reply.body);
+            return reply.code == 200 ? 0 : 1;
+        } else if ("mouse".equals(sub)) {
+            if (args.length < 3) { System.out.println("Usage: ghostport hid mouse <move dx dy|click left|right|middle|double|scroll delta>"); return 1; }
+            String act = args[2].trim().toLowerCase(Locale.ROOT);
+            Map<String, Object> req = new LinkedHashMap<>();
+            if ("move".equals(act) && args.length >= 5) {
+                req.put("dx", Integer.parseInt(args[3]));
+                req.put("dy", Integer.parseInt(args[4]));
+            } else if ("click".equals(act) && args.length >= 4) {
+                req.put("click", args[3]);
+            } else if ("scroll".equals(act) && args.length >= 4) {
+                req.put("wheel", Integer.parseInt(args[3]));
+            } else {
+                System.out.println("Usage: ghostport hid mouse <move dx dy|click left|right|middle|double|scroll delta>");
+                return 1;
+            }
+            reply = JsonUtil.request("POST", base + "/api/hid/mouse", token, JsonUtil.stringify(req), 8000);
+            System.out.println(reply.body);
+            return reply.code == 200 ? 0 : 1;
+        }
+        printUsage();
+        return 1;
+    }
+
+    private static void printUsage() {
+        System.out.println("GhostPort v" + VERSION + " — Unified USB, Virtual Drive & Precision Input Controller");
+        System.out.println("Usage:");
+        System.out.println("  ghostport [status [--json]|charging|mtp|ptp|rndis|ncm|popup|heal]");
+        System.out.println("  ghostport mount <img_or_iso> [--lun 0..7] [--fat32|--dvd|--hdd] [--ro|--rw] [--usb2|--usb3] [--pure|--composite] [--append|--kernel]");
+        System.out.println("  ghostport unmount [lun|all]   (alias: eject)");
+        System.out.println("  ghostport dirs [list|add <path>|rm <path>|default <path>|reset]");
+        System.out.println("  ghostport mkimg <name_or_path> <size_mb> [fat32|fat16|exfat|ext4|raw] [label]");
+        System.out.println("  ghostport charge [on|off|status]");
+        System.out.println("  ghostport hid on [--ptp|--apple|--mouse] [--composite] | off | key <combo> [--hold ms] | type <text> | mouse <move|click|scroll>");
+        System.out.println("  ghostport images");
+    }
+
+    // ==================== Path Normalization & Low-level Utilities ====================
+
+    private static String toKernelPath(String p) {
+        if (p == null) return "";
+        if (p.equals("/sdcard")) return "/data/media/0";
+        if (p.startsWith("/sdcard/")) return "/data/media/0/" + p.substring("/sdcard/".length());
+        if (p.equals("/storage/emulated/0")) return "/data/media/0";
+        if (p.startsWith("/storage/emulated/0/")) return "/data/media/0/" + p.substring("/storage/emulated/0/".length());
+        return p;
+    }
+
+    private static String toDisplayPath(String p) {
+        if (p == null) return "";
+        if (p.equals("/data/media/0") || p.equals("/storage/emulated/0")) return "/sdcard";
+        if (p.startsWith("/data/media/0/")) return "/sdcard/" + p.substring("/data/media/0/".length());
+        if (p.startsWith("/storage/emulated/0/")) return "/sdcard/" + p.substring("/storage/emulated/0/".length());
+        return p;
+    }
+
+    private static boolean isAllowedImagePath(String canonical) {
+        return canonical.startsWith("/data/media/0/")
+                || canonical.startsWith("/storage/emulated/0/")
+                || canonical.startsWith("/data/local/tmp/")
+                || canonical.startsWith("/mnt/media_rw/");
+    }
+
+    private static boolean isAllowedImageDir(String canonical) {
+        return canonical.equals("/data/media/0")
+                || canonical.startsWith("/data/media/0/")
+                || canonical.equals("/storage/emulated/0")
+                || canonical.startsWith("/storage/emulated/0/")
+                || canonical.equals("/data/local/tmp")
+                || canonical.startsWith("/data/local/tmp/")
+                || canonical.equals("/mnt/media_rw")
+                || canonical.startsWith("/mnt/media_rw/");
+    }
+
+    private static int getFileOwnerUid(String path) {
+        try {
+            Object uid = Files.getAttribute(Paths.get(path), "unix:uid");
+            if (uid instanceof Number) return ((Number) uid).intValue();
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static String readTrim(String path) {
+        try {
+            return new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8).trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static List<String> readTailLines(String path, int maxLines) {
+        try {
+            List<String> all = Files.readAllLines(Paths.get(path), StandardCharsets.UTF_8);
+            int from = Math.max(0, all.size() - maxLines);
+            return new ArrayList<>(all.subList(from, all.size()));
+        } catch (Throwable t) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static void writeSilent(String path, String val) {
+        try (FileOutputStream fos = new FileOutputStream(path)) {
+            fos.write((val + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void writeFileStrict(String path, String val) {
+        try (FileOutputStream fos = new FileOutputStream(path)) {
+            fos.write((val + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new RuntimeException("Failed writing " + path + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static void writeFileText(String path, String val) {
+        try {
+            Files.write(Paths.get(path), (val + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            log("writeFileText(" + path + ") error: " + t);
+        }
+    }
+
+    private static void deletePathSilent(String path) {
+        try { Files.deleteIfExists(Paths.get(path)); } catch (Throwable ignored) {}
+    }
+
+    private static void deleteDirSilent(File dir) {
+        try {
+            if (dir.isDirectory()) dir.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void setPropSafe(String key, String val) {
+        try {
+            SystemProperties.set(key, val);
+        } catch (Throwable t) {
+            execQuiet("/system/bin/setprop", key, val);
+        }
+    }
+
+    private static final class CmdRes {
+        final int code;
+        final String out;
+        CmdRes(int code, String out) { this.code = code; this.out = out; }
+    }
+
+    private static CmdRes runCmd(long timeoutMs, String... cmd) {
+        try {
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            String out = JsonUtil.readAll(p.getInputStream());
+            boolean done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            if (!done) {
+                p.destroyForcibly();
+                return new CmdRes(-1, "Timed out: " + String.join(" ", cmd));
+            }
+            return new CmdRes(p.exitValue(), out.trim());
+        } catch (Throwable t) {
+            return new CmdRes(-1, t.toString());
+        }
+    }
+
+    private static void execQuiet(String... cmd) {
+        try {
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            p.waitFor(3, TimeUnit.SECONDS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void sleepQuiet(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    private static int getMyPid() {
+        try {
+            return Integer.parseInt(Files.readSymbolicLink(Paths.get("/proc/self")).toString());
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static synchronized void log(String msg) {
+        String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date());
+        String line = ts + " [GhostPort] " + msg + "\n";
+        try {
+            File dir = new File(RUNTIME_DIR);
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(LOG_PATH);
+            if (f.exists() && f.length() > MAX_LOG_BYTES) {
+                File old = new File(LOG_OLD_PATH);
+                if (old.exists()) old.delete();
+                f.renameTo(old);
+            }
+            try (FileOutputStream fos = new FileOutputStream(f, true)) {
+                fos.write(line.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+}

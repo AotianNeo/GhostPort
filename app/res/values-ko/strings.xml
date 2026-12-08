@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 앱 및 탭 -->
+    <string name="app_name">GhostPort</string>
+    <string name="tile_label">GhostPort</string>
+    <string name="tab_boot">부팅</string>
+    <string name="tab_input">입력</string>
+    <string name="tab_system">시스템</string>
+
+    <!-- 동작 버튼 -->
+    <string name="action_refresh">새로고침</string>
+    <string name="action_start_service">서비스 시작</string>
+    <string name="action_retry_after_root">권한 허용 후 재시도</string>
+    <string name="action_eject">꺼내기</string>
+    <string name="action_eject_all">모두 꺼내기</string>
+    <string name="action_mount">마운트</string>
+    <string name="action_mounted_badge">마운트됨</string>
+    <string name="action_dirs">폴더</string>
+    <string name="action_add">추가</string>
+    <string name="action_cancel">취소</string>
+    <string name="action_done">완료</string>
+    <string name="action_delete">삭제</string>
+    <string name="action_create">만들기</string>
+    <string name="action_mount_now">지금 마운트</string>
+    <string name="action_send">전송</string>
+    <string name="action_close">닫기</string>
+    <string name="action_enable">켜기</string>
+    <string name="action_heal">USB 복구</string>
+    <string name="action_sys_popup">USB 설정</string>
+    <string name="action_restart_service">서비스 재시작</string>
+    <string name="action_copy_diag">진단 정보 복사</string>
+    <string name="action_expand">펼치기</string>
+    <string name="action_collapse">접기</string>
+    <string name="action_reset_default">기본값 복원</string>
+    <string name="action_browse_dir">폴더 찾아보기</string>
+    <string name="action_manual_input">경로 직접 입력</string>
+    <string name="action_sys_picker">시스템 선택기</string>
+    <string name="action_set_default">기본으로 설정</string>
+    <string name="action_remove">제거</string>
+    <string name="action_add_current_dir">현재 폴더 추가</string>
+    <string name="action_up_dir">상위 폴더</string>
+
+    <!-- 상태 및 Root -->
+    <string name="status_connecting">연결 중…</string>
+    <string name="status_starting">데몬 시작 중…</string>
+    <string name="status_needs_root">Root 권한 필요</string>
+    <string name="status_offline">서비스 오프라인</string>
+    <string name="status_charging">충전 전용</string>
+    <string name="status_charge_paused">충전 일시 중지됨</string>
+    <string name="status_mtp">파일 전송 (MTP)</string>
+    <string name="status_ptp">카메라 전송 (PTP)</string>
+    <string name="status_rndis">USB 테더링 (RNDIS)</string>
+    <string name="status_ncm">USB 이더넷 (NCM)</string>
+    <string name="status_hid_mouse">범용 마우스</string>
+    <string name="status_hid_ptp">Win 정밀 터치패드</string>
+    <string name="status_hid_apple">Apple 트랙패드</string>
+    <string name="status_mounted_n">드라이브 %1$d개</string>
+    <string name="root_prompt_missing">su 바이너리를 찾을 수 없습니다. USB Gadget 제어를 위해 Magisk, KernelSU 또는 APatch를 설치하세요.</string>
+    <string name="root_prompt_denied">Root 권한이 거부되었습니다. GhostPort에 슈퍼유저 권한을 허용한 뒤 다시 시도하세요.</string>
+
+    <!-- 부팅 및 마운트 모드 -->
+    <string name="boot_local_images">로컬 이미지 (%1$d)</string>
+    <string name="boot_scan_prefix">스캔 위치: %1$s</string>
+    <string name="boot_empty_hint">ISO 또는 IMG 파일이 없습니다. 스캔 폴더를 추가하거나 이미지를 가져오세요.</string>
+    <string name="boot_active_multi">가상 드라이브 %1$d개 마운트됨</string>
+    <string name="boot_type_optical">광학 ISO</string>
+    <string name="boot_type_hybrid">하이브리드 ISO</string>
+    <string name="boot_type_iso">ISO 이미지</string>
+    <string name="boot_type_disk">디스크 이미지</string>
+    <string name="mode_fat32_title">가상 FAT32 UEFI 부팅 디스크</string>
+    <string name="mode_fat32_desc">Windows, Linux 및 WinPE 설치용 제로카피 UEFI 부팅 드라이브</string>
+    <string name="mode_dvd_title">가상 DVD-ROM</string>
+    <string name="mode_dvd_desc">레거시 BIOS 및 UEFI 부팅을 지원하는 ISO-9660 / El Torito 광학 드라이브</string>
+    <string name="mode_hdd_title">네이티브 USB 플래시 / 디스크</string>
+    <string name="mode_hdd_desc">하이브리드 ISO, IMG 및 원본 디스크 이미지용 직접 블록 장치</string>
+    <string name="mode_recommended_tag">추천</string>
+    <string name="mode_ro_disk">읽기 전용</string>
+    <string name="mode_rw_disk">읽기/쓰기</string>
+    <string name="speed_usb2_compat">USB 2.0 호환</string>
+    <string name="speed_usb3_fast">USB 3.0 초고속</string>
+    <string name="strategy_composite_tag">복합 모드</string>
+    <string name="adv_options_closed">고급 옵션 ▾</string>
+    <string name="adv_options_open">고급 옵션 ▴</string>
+    <string name="adv_rw_title">호스트 쓰기 허용 (RW)</string>
+    <string name="adv_rw_desc">PC에서 마운트된 디스크 이미지의 파일을 직접 수정할 수 있습니다</string>
+    <string name="adv_usb3_title">USB 3.0 SuperSpeed 활성화</string>
+    <string name="adv_usb3_desc">지원되는 USB-C 케이블과 호스트 포트에서 전송 속도를 높입니다</string>
+    <string name="adv_append_title">추가 드라이브로 마운트</string>
+    <string name="adv_append_desc">기존 마운트된 LUN을 유지하면서 새 가상 드라이브를 함께 연결합니다</string>
+    <string name="adv_composite_title">입력 장치 유지 (복합 모드)</string>
+    <string name="adv_composite_desc">가상 저장소와 HID 키보드/터치패드를 동시에 노출합니다</string>
+    <string name="adv_delete_image">이미지 파일 삭제</string>
+
+    <!-- 추가 / 삭제 / 생성 / 폴더 대화상자 -->
+    <string name="add_dialog_title">이미지 추가</string>
+    <string name="add_import_file">로컬 ISO / IMG 가져오기</string>
+    <string name="add_create_blank">빈 디스크 이미지 만들기</string>
+    <string name="delete_confirm_title">이미지 삭제</string>
+    <string name="delete_confirm_msg">영구 삭제: %1$s</string>
+    <string name="create_img_title">빈 디스크 이미지 만들기</string>
+    <string name="create_img_filename">파일 이름 (저장 위치: %1$s)</string>
+    <string name="create_img_size">용량 (MB)</string>
+    <string name="create_img_fs">파일 시스템</string>
+    <string name="create_fs_fat32">FAT32 (범용 호환)</string>
+    <string name="create_fs_exfat">exFAT (대용량 파일)</string>
+    <string name="create_fs_ext4">ext4 (Linux)</string>
+    <string name="create_fs_raw">RAW (포맷 안 함)</string>
+    <string name="dirs_dialog_title">이미지 스캔 폴더</string>
+    <string name="dirs_recursive_title">하위 폴더 재귀 스캔</string>
+    <string name="dirs_recursive_desc">하위 디렉터리에 있는 ISO 및 IMG 파일도 자동으로 검색합니다</string>
+    <string name="dirs_browse_title">저장소 찾아보기</string>
+    <string name="dirs_manual_title">폴더 경로 입력</string>
+    <string name="dirs_images_count">이미지 %1$d개</string>
+    <string name="dirs_empty">설정된 스캔 폴더가 없습니다</string>
+    <string name="dirs_added">폴더가 추가되었습니다</string>
+    <string name="dirs_no_subdirs">이 폴더에 하위 폴더가 없습니다</string>
+
+    <!-- 가상 입력 (터치패드 및 키보드) -->
+    <string name="input_header_active">%1$s 활성</string>
+    <string name="input_header_idle">가상 입력 대기 중</string>
+    <string name="input_mode_ptp">Win 정밀 터치패드</string>
+    <string name="input_mode_apple">Apple 트랙패드</string>
+    <string name="input_mode_mouse">범용 마우스</string>
+    <string name="input_hint_ptp">1000 Hz Windows 정밀 터치패드 · 한 손가락 이동 · 두 손가락 스크롤/우클릭 · 3/4손가락 제스처</string>
+    <string name="input_hint_apple">1000 Hz Apple Magic Trackpad · 네이티브 macOS 제스처 및 관성 스크롤</string>
+    <string name="input_hint_mouse">범용 HID 마우스 · 한 손가락 이동 · 탭 좌클릭 · 두 손가락 탭 우클릭 · 두 손가락 스크롤</string>
+    <string name="input_hint_disabled">위에서 가상 입력을 켜면 이 영역을 1000 Hz USB 터치패드로 사용할 수 있습니다</string>
+    <string name="input_dragging_hint">드래그 중 · 손가락을 떼면 놓기</string>
+    <string name="input_btn_left">좌클릭</string>
+    <string name="input_btn_right">우클릭</string>
+    <string name="input_btn_wup">휠 ↑</string>
+    <string name="input_btn_wdn">휠 ↓</string>
+    <string name="input_kbd_section_fn">F1–F12</string>
+    <string name="input_kbd_section_nav">탐색 및 단축키</string>
+    <string name="input_text_hint">USB 키보드로 전송할 텍스트 입력…</string>
+    <string name="input_hz_badge">%1$d Hz · %2$d손가락</string>
+
+    <!-- 시스템 및 진단 -->
+    <string name="sys_usb_modes">표준 USB 모드</string>
+    <string name="sys_mode_charging">충전 전용</string>
+    <string name="sys_mode_mtp">파일 전송 (MTP)</string>
+    <string name="sys_mode_ptp">카메라 (PTP)</string>
+    <string name="sys_mode_rndis">USB 테더링 (RNDIS)</string>
+    <string name="sys_mode_ncm">USB 이더넷 (NCM)</string>
+    <string name="sys_charge_title">USB 충전 일시 중지</string>
+    <string name="sys_charge_desc">배터리 %1$s%% · %2$s</string>
+    <string name="sys_language_title">언어 설정</string>
+    <string name="sys_language_desc">데몬을 재시작하지 않고 앱 표시 언어를 즉시 전환합니다</string>
+    <string name="lang_system">시스템 기본값</string>
+    <string name="sys_diag_title">하드웨어 및 Gadget 진단</string>
+    <string name="diag_runtime">실행 환경</string>
+    <string name="diag_engine">스토리지 엔진</string>
+    <string name="diag_udc">UDC 컨트롤러</string>
+    <string name="diag_vid_pid">VID / PID</string>
+    <string name="diag_configfs">ConfigFS 기능</string>
+    <string name="diag_os_desc">OS 디스크립터</string>
+    <string name="diag_hal">USB HAL</string>
+    <string name="diag_typec">Type-C 역할</string>
+    <string name="diag_pids">프로세스 PID</string>
+    <string name="diag_standalone_mode">독립형 APK · v%1$s</string>
+
+    <!-- 토스트 및 미리보기 -->
+    <string name="toast_busy">작업 진행 중…</string>
+    <string name="toast_done">완료</string>
+    <string name="toast_failed">실패: %1$s</string>
+    <string name="toast_copied">진단 정보가 복사되었습니다</string>
+    <string name="toast_sent">전송됨</string>
+    <string name="toast_starting">GhostPort 서비스 시작 중…</string>
+    <string name="toast_mounting">가상 드라이브 마운트 중…</string>
+    <string name="toast_unmounting">가상 드라이브 꺼내는 중…</string>
+    <string name="toast_switching">USB 모드 전환 중…</string>
+    <string name="toast_enabling_hid">가상 입력 활성화 중…</string>
+    <string name="toast_disabling_hid">가상 입력 비활성화 중…</string>
+    <string name="toast_restarting">서비스 재시작 중…</string>
+    <string name="demo_banner_label">미리보기 모드</string>
+</resources>

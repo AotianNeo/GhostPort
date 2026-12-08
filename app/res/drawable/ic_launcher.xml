@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep obsidian rounded squircle backdrop -->
+    <path
+        android:fillColor="#090D16"
+        android:pathData="M28,4 H80 A24,24 0 0 1 104,28 V80 A24,24 0 0 1 80,104 H28 A24,24 0 0 1 4,80 V28 A24,24 0 0 1 28,4 Z" />
+
+    <!-- Subtle radial phase-portal ambient glow -->
+    <path android:pathData="M28,4 H80 A24,24 0 0 1 104,28 V80 A24,24 0 0 1 80,104 H28 A24,24 0 0 1 4,80 V28 A24,24 0 0 1 28,4 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="50"
+                android:gradientRadius="48"
+                android:type="radial">
+                <item
+                    android:color="#2E38BDF8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#1038BDF8"
+                    android:offset="0.52" />
+                <item
+                    android:color="#00090D16"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Precision machined obsidian rim highlight -->
+    <path
+        android:pathData="M28,5.2 H80 A22.8,22.8 0 0 1 102.8,28 V80 A22.8,22.8 0 0 1 80,102.8 H28 A22.8,22.8 0 0 1 5.2,80 V28 A22.8,22.8 0 0 1 28,5.2 Z"
+        android:strokeAlpha="0.85"
+        android:strokeColor="#1E293B"
+        android:strokeWidth="1.2" />
+
+    <!-- Outer ethereal ghost-orbit phase echoes -->
+    <path
+        android:pathData="M20.17,41.69 A36,36 0 0 1 87.83,41.69"
+        android:strokeAlpha="0.24"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.5" />
+    <path
+        android:pathData="M87.83,66.31 A36,36 0 0 1 20.17,66.31"
+        android:strokeAlpha="0.24"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.5" />
+
+    <!-- Primary phase-gate portal arcs: soft luminous under-glow -->
+    <path
+        android:pathData="M27.72,41.74 A29,29 0 0 1 80.28,41.74"
+        android:strokeAlpha="0.20"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="7.5" />
+    <path
+        android:pathData="M80.28,66.26 A29,29 0 0 1 27.72,66.26"
+        android:strokeAlpha="0.20"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="7.5" />
+
+    <!-- Primary phase-gate portal arcs: crisp cyan beam -->
+    <path
+        android:pathData="M27.72,41.74 A29,29 0 0 1 80.28,41.74"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:pathData="M80.28,66.26 A29,29 0 0 1 27.72,66.26"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Vertical phase-alignment micro-reticles -->
+    <path
+        android:pathData="M54,31 V36"
+        android:strokeAlpha="0.72"
+        android:strokeColor="#E0F2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.0" />
+    <path
+        android:pathData="M54,72 V77"
+        android:strokeAlpha="0.72"
+        android:strokeColor="#E0F2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.0" />
+
+    <!-- Central USB-C receptacle capsule: ambient cyan bloom -->
+    <path
+        android:pathData="M41,43 H67 A11,11 0 0 1 67,65 H41 A11,11 0 0 1 41,43 Z"
+        android:strokeAlpha="0.26"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="6.8" />
+
+    <!-- Central USB-C receptacle capsule: recessed cavity + ice-white rim -->
+    <path
+        android:fillColor="#0D1627"
+        android:pathData="M41,43 H67 A11,11 0 0 1 67,65 H41 A11,11 0 0 1 41,43 Z"
+        android:strokeColor="#E0F2FE"
+        android:strokeWidth="3.2" />
+
+    <!-- Internal USB-C contact blade: cyan outer + ice-white core -->
+    <path
+        android:pathData="M40.5,54 H58.5"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.4" />
+    <path
+        android:pathData="M41,54 H58"
+        android:strokeColor="#E0F2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+
+    <!-- Subtle emerald live-link phase dot with halo -->
+    <path
+        android:fillAlpha="0.30"
+        android:fillColor="#22C55E"
+        android:pathData="M67,48.6 A5.4,5.4 0 1 1 67,59.4 A5.4,5.4 0 1 1 67,48.6 Z" />
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M67,51.1 A2.9,2.9 0 1 1 67,56.9 A2.9,2.9 0 1 1 67,51.1 Z" />
+    <path
+        android:fillColor="#DCFCE7"
+        android:pathData="M66.2,52.3 A0.9,0.9 0 1 1 66.2,54.1 A0.9,0.9 0 1 1 66.2,52.3 Z" />
+
+</vector>

@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- アプリとタブ -->
+    <string name="app_name">GhostPort</string>
+    <string name="tile_label">GhostPort</string>
+    <string name="tab_boot">起動</string>
+    <string name="tab_input">入力</string>
+    <string name="tab_system">システム</string>
+
+    <!-- 操作ボタン -->
+    <string name="action_refresh">更新</string>
+    <string name="action_start_service">サービス開始</string>
+    <string name="action_retry_after_root">権限許可後に再試行</string>
+    <string name="action_eject">取り出し</string>
+    <string name="action_eject_all">すべて取り出し</string>
+    <string name="action_mount">マウント</string>
+    <string name="action_mounted_badge">マウント済</string>
+    <string name="action_dirs">フォルダ</string>
+    <string name="action_add">追加</string>
+    <string name="action_cancel">キャンセル</string>
+    <string name="action_done">完了</string>
+    <string name="action_delete">削除</string>
+    <string name="action_create">作成</string>
+    <string name="action_mount_now">今すぐマウント</string>
+    <string name="action_send">送信</string>
+    <string name="action_close">閉じる</string>
+    <string name="action_enable">有効化</string>
+    <string name="action_heal">USB を修復</string>
+    <string name="action_sys_popup">USB 設定</string>
+    <string name="action_restart_service">サービス再起動</string>
+    <string name="action_copy_diag">診断情報をコピー</string>
+    <string name="action_expand">展開</string>
+    <string name="action_collapse">折りたたむ</string>
+    <string name="action_reset_default">初期値に戻す</string>
+    <string name="action_browse_dir">フォルダを参照</string>
+    <string name="action_manual_input">パスを手動入力</string>
+    <string name="action_sys_picker">システム選択画面</string>
+    <string name="action_set_default">既定に設定</string>
+    <string name="action_remove">削除</string>
+    <string name="action_add_current_dir">このフォルダを追加</string>
+    <string name="action_up_dir">上のフォルダへ</string>
+
+    <!-- ステータスと Root -->
+    <string name="status_connecting">接続中…</string>
+    <string name="status_starting">デーモン起動中…</string>
+    <string name="status_needs_root">Root 権限が必要</string>
+    <string name="status_offline">サービス停止中</string>
+    <string name="status_charging">充電のみ</string>
+    <string name="status_charge_paused">充電一時停止中</string>
+    <string name="status_mtp">ファイル転送 (MTP)</string>
+    <string name="status_ptp">カメラ接続 (PTP)</string>
+    <string name="status_rndis">USB テザリング (RNDIS)</string>
+    <string name="status_ncm">USB イーサネット (NCM)</string>
+    <string name="status_hid_mouse">汎用マウス</string>
+    <string name="status_hid_ptp">Win 高精度パッド</string>
+    <string name="status_hid_apple">Apple トラックパッド</string>
+    <string name="status_mounted_n">%1$d 台マウント中</string>
+    <string name="root_prompt_missing">su バイナリが見つかりません。USB Gadget を制御するには Magisk、KernelSU、または APatch を導入してください。</string>
+    <string name="root_prompt_denied">Root 権限が拒否されました。GhostPort にスーパーユーザー権限を許可してから再試行してください。</string>
+
+    <!-- 起動ディスクとマウント方式 -->
+    <string name="boot_local_images">ローカルイメージ (%1$d)</string>
+    <string name="boot_scan_prefix">スキャン先：%1$s</string>
+    <string name="boot_empty_hint">ISO / IMG ファイルが見つかりません。フォルダを追加するかイメージを取り込んでください。</string>
+    <string name="boot_active_multi">%1$d 台の仮想ドライブをマウント中</string>
+    <string name="boot_type_optical">光学 ISO</string>
+    <string name="boot_type_hybrid">ハイブリッド ISO</string>
+    <string name="boot_type_iso">ISO イメージ</string>
+    <string name="boot_type_disk">ディスクイメージ</string>
+    <string name="mode_fat32_title">仮想 FAT32 UEFI 起動ディスク</string>
+    <string name="mode_fat32_desc">Windows・Linux・WinPE インストーラー向けのゼロコピー UEFI 起動ドライブ</string>
+    <string name="mode_dvd_title">仮想 DVD-ROM ドライブ</string>
+    <string name="mode_dvd_desc">レガシー BIOS / UEFI 起動に対応した ISO-9660 / El Torito 光学ドライブ</string>
+    <string name="mode_hdd_title">ネイティブ USB フラッシュ / ディスク</string>
+    <string name="mode_hdd_desc">ハイブリッド ISO・IMG・生ディスクイメージ向けの直接ブロックデバイス</string>
+    <string name="mode_recommended_tag">推奨</string>
+    <string name="mode_ro_disk">読み取り専用</string>
+    <string name="mode_rw_disk">読み書き可</string>
+    <string name="speed_usb2_compat">USB 2.0 互換</string>
+    <string name="speed_usb3_fast">USB 3.0 高速</string>
+    <string name="strategy_composite_tag">複合モード</string>
+    <string name="adv_options_closed">詳細オプション ▾</string>
+    <string name="adv_options_open">詳細オプション ▴</string>
+    <string name="adv_rw_title">ホストからの書き込みを許可 (RW)</string>
+    <string name="adv_rw_desc">マウント済みディスクイメージ上のファイルを PC 側から直接編集できます</string>
+    <string name="adv_usb3_title">USB 3.0 SuperSpeed を有効化</string>
+    <string name="adv_usb3_desc">対応ケーブルとホストポートで高速な転送レートを使用します</string>
+    <string name="adv_append_title">追加ドライブとしてマウント</string>
+    <string name="adv_append_desc">現在マウント中のドライブを維持したまま新しい LUN を追加します</string>
+    <string name="adv_composite_title">入力デバイスを維持（複合モード）</string>
+    <string name="adv_composite_desc">仮想ストレージと HID キーボード／トラックパッドを同時に公開します</string>
+    <string name="adv_delete_image">イメージファイルを削除</string>
+
+    <!-- 追加 / 削除 / 作成 / フォルダダイアログ -->
+    <string name="add_dialog_title">イメージを追加</string>
+    <string name="add_import_file">ローカル ISO / IMG を取り込む</string>
+    <string name="add_create_blank">空のディスクイメージを作成</string>
+    <string name="delete_confirm_title">イメージの削除</string>
+    <string name="delete_confirm_msg">完全に削除しますか：%1$s</string>
+    <string name="create_img_title">空のディスクイメージを作成</string>
+    <string name="create_img_filename">ファイル名（保存先：%1$s）</string>
+    <string name="create_img_size">容量 (MB)</string>
+    <string name="create_img_fs">ファイルシステム</string>
+    <string name="create_fs_fat32">FAT32（汎用）</string>
+    <string name="create_fs_exfat">exFAT（大容量ファイル対応）</string>
+    <string name="create_fs_ext4">ext4（Linux）</string>
+    <string name="create_fs_raw">RAW（未フォーマット）</string>
+    <string name="dirs_dialog_title">スキャン対象フォルダ</string>
+    <string name="dirs_recursive_title">サブフォルダを再帰スキャン</string>
+    <string name="dirs_recursive_desc">下位ディレクトリ内の ISO / IMG ファイルも自動検出します</string>
+    <string name="dirs_browse_title">ストレージを参照</string>
+    <string name="dirs_manual_title">フォルダパスを入力</string>
+    <string name="dirs_images_count">%1$d 件のイメージ</string>
+    <string name="dirs_empty">スキャンフォルダが未設定です</string>
+    <string name="dirs_added">フォルダを追加しました</string>
+    <string name="dirs_no_subdirs">このフォルダ内にサブフォルダはありません</string>
+
+    <!-- 仮想トラックパッドとキーボード -->
+    <string name="input_header_active">%1$s 稼働中</string>
+    <string name="input_header_idle">仮想入力は待機中</string>
+    <string name="input_mode_ptp">Win 高精度パッド</string>
+    <string name="input_mode_apple">Apple パッド</string>
+    <string name="input_mode_mouse">汎用マウス</string>
+    <string name="input_hint_ptp">1000 Hz Windows 高精度パッド · 1本指移動 · 2本指スクロール/右クリック · 3/4本指ジェスチャー</string>
+    <string name="input_hint_apple">1000 Hz Apple Magic Trackpad · ネイティブ macOS ジェスチャーと慣性スクロール</string>
+    <string name="input_hint_mouse">汎用 HID マウス · 1本指移動 · タップで左クリック · 2本指タップで右クリック · 2本指スクロール</string>
+    <string name="input_hint_disabled">上で仮想入力を有効にすると、この画面を 1000 Hz USB トラックパッドとして使えます</string>
+    <string name="input_dragging_hint">ドラッグ中 · 指を離すと解除</string>
+    <string name="input_btn_left">左クリック</string>
+    <string name="input_btn_right">右クリック</string>
+    <string name="input_btn_wup">上へ ↑</string>
+    <string name="input_btn_wdn">下へ ↓</string>
+    <string name="input_kbd_section_fn">F1–F12</string>
+    <string name="input_kbd_section_nav">ナビ &amp; 特殊キー</string>
+    <string name="input_text_hint">USB キーボードで送信するテキストを入力…</string>
+    <string name="input_hz_badge">%1$d Hz · %2$d指</string>
+
+    <!-- システムと診断 -->
+    <string name="sys_usb_modes">標準 USB モード</string>
+    <string name="sys_mode_charging">充電のみ</string>
+    <string name="sys_mode_mtp">ファイル転送 (MTP)</string>
+    <string name="sys_mode_ptp">カメラ転送 (PTP)</string>
+    <string name="sys_mode_rndis">USB テザリング (RNDIS)</string>
+    <string name="sys_mode_ncm">USB イーサネット (NCM)</string>
+    <string name="sys_charge_title">USB 充電を一時停止</string>
+    <string name="sys_charge_desc">バッテリー %1$s%% · %2$s</string>
+    <string name="sys_language_title">表示言語</string>
+    <string name="sys_language_desc">デーモンを再起動せずにアプリの言語を即時切り替えます</string>
+    <string name="lang_system">システム標準</string>
+    <string name="sys_diag_title">ハードウェアと Gadget 診断</string>
+    <string name="diag_runtime">実行モード</string>
+    <string name="diag_engine">ストレージエンジン</string>
+    <string name="diag_udc">UDC コントローラー</string>
+    <string name="diag_vid_pid">VID / PID</string>
+    <string name="diag_configfs">ConfigFS 機能</string>
+    <string name="diag_os_desc">OS 記述子</string>
+    <string name="diag_hal">USB HAL</string>
+    <string name="diag_typec">Type-C ロール</string>
+    <string name="diag_pids">プロセス PID</string>
+    <string name="diag_standalone_mode">スタンドアロン APK · v%1$s</string>
+
+    <!-- トーストとプレビュー -->
+    <string name="toast_busy">処理を実行中…</string>
+    <string name="toast_done">完了しました</string>
+    <string name="toast_failed">失敗：%1$s</string>
+    <string name="toast_copied">診断情報をコピーしました</string>
+    <string name="toast_sent">送信しました</string>
+    <string name="toast_starting">GhostPort サービスを起動中…</string>
+    <string name="toast_mounting">仮想ドライブをマウント中…</string>
+    <string name="toast_unmounting">仮想ドライブを取り出し中…</string>
+    <string name="toast_switching">USB モードを切り替え中…</string>
+    <string name="toast_enabling_hid">仮想入力を有効化中…</string>
+    <string name="toast_disabling_hid">仮想入力を無効化中…</string>
+    <string name="toast_restarting">サービスを再起動中…</string>
+    <string name="demo_banner_label">プレビューモード</string>
+</resources>

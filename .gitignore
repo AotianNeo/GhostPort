@@ -1,0 +1,21 @@
+# Signing keys & credentials
+*.keystore
+*.jks
+
+# Build outputs & packaged artifacts
+dist/
+*.apk
+*.dex
+*.class
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+*.iml
+
+# Temporary files & logs
+*.tmp
+*.log

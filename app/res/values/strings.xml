@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App & Tabs -->
+    <string name="app_name">GhostPort</string>
+    <string name="tile_label">GhostPort</string>
+    <string name="tab_boot">Boot</string>
+    <string name="tab_input">Input</string>
+    <string name="tab_system">System</string>
+
+    <!-- Actions -->
+    <string name="action_refresh">Refresh</string>
+    <string name="action_start_service">Start Service</string>
+    <string name="action_retry_after_root">Retry After Root</string>
+    <string name="action_eject">Eject</string>
+    <string name="action_eject_all">Eject All</string>
+    <string name="action_mount">Mount</string>
+    <string name="action_mounted_badge">Mounted</string>
+    <string name="action_dirs">Folders</string>
+    <string name="action_add">Add</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_create">Create</string>
+    <string name="action_mount_now">Mount Now</string>
+    <string name="action_send">Send</string>
+    <string name="action_close">Close</string>
+    <string name="action_enable">Enable</string>
+    <string name="action_heal">Repair USB</string>
+    <string name="action_sys_popup">USB Settings</string>
+    <string name="action_restart_service">Restart Service</string>
+    <string name="action_copy_diag">Copy Diagnostics</string>
+    <string name="action_expand">Expand</string>
+    <string name="action_collapse">Collapse</string>
+    <string name="action_reset_default">Reset Default</string>
+    <string name="action_browse_dir">Browse Folder</string>
+    <string name="action_manual_input">Enter Path</string>
+    <string name="action_sys_picker">System Picker</string>
+    <string name="action_set_default">Set Default</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_add_current_dir">Add This Folder</string>
+    <string name="action_up_dir">Parent Folder</string>
+
+    <!-- Status & Root -->
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_starting">Starting Daemon…</string>
+    <string name="status_needs_root">Root Required</string>
+    <string name="status_offline">Service Offline</string>
+    <string name="status_charging">Charging Only</string>
+    <string name="status_charge_paused">Charging Paused</string>
+    <string name="status_mtp">MTP File Transfer</string>
+    <string name="status_ptp">PTP Camera</string>
+    <string name="status_rndis">USB Tethering (RNDIS)</string>
+    <string name="status_ncm">USB Ethernet (NCM)</string>
+    <string name="status_hid_mouse">Universal Mouse</string>
+    <string name="status_hid_ptp">Win Precision Trackpad</string>
+    <string name="status_hid_apple">Apple Magic Trackpad</string>
+    <string name="status_mounted_n">%1$d drives</string>
+    <string name="root_prompt_missing">No su binary found. Install Magisk, KernelSU, or APatch to unlock USB gadget control.</string>
+    <string name="root_prompt_denied">Root permission was denied. Grant superuser access to GhostPort and tap Retry.</string>
+
+    <!-- Boot & Mount Modes -->
+    <string name="boot_local_images">Local Images (%1$d)</string>
+    <string name="boot_scan_prefix">Scan: %1$s</string>
+    <string name="boot_empty_hint">No ISO or IMG files found. Add a folder or import an image to begin.</string>
+    <string name="boot_active_multi">%1$d drives mounted</string>
+    <string name="boot_type_optical">Optical ISO</string>
+    <string name="boot_type_hybrid">Hybrid ISO</string>
+    <string name="boot_type_iso">ISO Image</string>
+    <string name="boot_type_disk">Disk Image</string>
+    <string name="mode_fat32_title">Virtual FAT32 UEFI Boot</string>
+    <string name="mode_fat32_desc">Zero-copy UEFI boot drive for Windows, Linux &amp; WinPE installers</string>
+    <string name="mode_dvd_title">Virtual DVD-ROM</string>
+    <string name="mode_dvd_desc">ISO-9660 / El Torito optical drive for legacy BIOS &amp; UEFI boot</string>
+    <string name="mode_hdd_title">Raw USB Flash / Disk</string>
+    <string name="mode_hdd_desc">Direct block device for hybrid ISOs, IMG &amp; raw disk images</string>
+    <string name="mode_recommended_tag">Recommended</string>
+    <string name="mode_ro_disk">Read-Only</string>
+    <string name="mode_rw_disk">Read-Write</string>
+    <string name="speed_usb2_compat">USB 2.0 Compat</string>
+    <string name="speed_usb3_fast">USB 3.0 SuperSpeed</string>
+    <string name="strategy_composite_tag">Composite</string>
+    <string name="adv_options_closed">Advanced Options ▾</string>
+    <string name="adv_options_open">Advanced Options ▴</string>
+    <string name="adv_rw_title">Allow Write Access (RW)</string>
+    <string name="adv_rw_desc">Let the host modify files directly on the mounted disk image</string>
+    <string name="adv_usb3_title">Force USB 3.0 SuperSpeed</string>
+    <string name="adv_usb3_desc">Higher throughput on compatible USB-C cables and host ports</string>
+    <string name="adv_append_title">Mount as Additional Drive</string>
+    <string name="adv_append_desc">Keep existing mounted LUNs active and attach alongside them</string>
+    <string name="adv_composite_title">Keep Input Active (Composite)</string>
+    <string name="adv_composite_desc">Expose virtual storage and HID keyboard/trackpad simultaneously</string>
+    <string name="adv_delete_image">Delete Image File</string>
+
+    <!-- Add / Delete / Create / Folders Dialogs -->
+    <string name="add_dialog_title">Add Image</string>
+    <string name="add_import_file">Import Local ISO / IMG</string>
+    <string name="add_create_blank">Create Blank Disk Image</string>
+    <string name="delete_confirm_title">Delete Image</string>
+    <string name="delete_confirm_msg">Permanently delete: %1$s</string>
+    <string name="create_img_title">Create Blank Disk Image</string>
+    <string name="create_img_filename">Filename (saved in %1$s)</string>
+    <string name="create_img_size">Capacity (MB)</string>
+    <string name="create_img_fs">Filesystem</string>
+    <string name="create_fs_fat32">FAT32 (Universal)</string>
+    <string name="create_fs_exfat">exFAT (Large Files)</string>
+    <string name="create_fs_ext4">ext4 (Linux)</string>
+    <string name="create_fs_raw">RAW (Unformatted)</string>
+    <string name="dirs_dialog_title">Image Scan Folders</string>
+    <string name="dirs_recursive_title">Scan Subfolders Recursively</string>
+    <string name="dirs_recursive_desc">Include nested directories when discovering ISO and IMG files</string>
+    <string name="dirs_browse_title">Browse Storage</string>
+    <string name="dirs_manual_title">Enter Folder Path</string>
+    <string name="dirs_images_count">%1$d images</string>
+    <string name="dirs_empty">No scan folders configured</string>
+    <string name="dirs_added">Folder added</string>
+    <string name="dirs_no_subdirs">No subfolders in this directory</string>
+
+    <!-- Virtual Input (Touchpad & Keyboard) -->
+    <string name="input_header_active">%1$s Active</string>
+    <string name="input_header_idle">Virtual Input Idle</string>
+    <string name="input_mode_ptp">Win Precision</string>
+    <string name="input_mode_apple">Apple Trackpad</string>
+    <string name="input_mode_mouse">Universal Mouse</string>
+    <string name="input_hint_ptp">1000 Hz Windows Precision · 1F move · 2F scroll &amp; right-click · 3F/4F gestures</string>
+    <string name="input_hint_apple">1000 Hz Apple Magic Trackpad · Native macOS gestures &amp; momentum scroll</string>
+    <string name="input_hint_mouse">Universal HID Mouse · 1F move · tap click · 2F tap right-click · 2F scroll</string>
+    <string name="input_hint_disabled">Enable Virtual Input above to turn this surface into a 1000 Hz USB trackpad</string>
+    <string name="input_dragging_hint">Dragging · lift finger to release</string>
+    <string name="input_btn_left">Left</string>
+    <string name="input_btn_right">Right</string>
+    <string name="input_btn_wup">Wheel ↑</string>
+    <string name="input_btn_wdn">Wheel ↓</string>
+    <string name="input_kbd_section_fn">F1–F12</string>
+    <string name="input_kbd_section_nav">Nav &amp; Shortcuts</string>
+    <string name="input_text_hint">Type text to inject via USB keyboard…</string>
+    <string name="input_hz_badge">%1$d Hz · %2$dF</string>
+
+    <!-- System & Diagnostics -->
+    <string name="sys_usb_modes">Standard USB Modes</string>
+    <string name="sys_mode_charging">Charging Only</string>
+    <string name="sys_mode_mtp">File Transfer (MTP)</string>
+    <string name="sys_mode_ptp">Camera (PTP)</string>
+    <string name="sys_mode_rndis">USB Tethering (RNDIS)</string>
+    <string name="sys_mode_ncm">USB Ethernet (NCM)</string>
+    <string name="sys_charge_title">Pause USB Charging</string>
+    <string name="sys_charge_desc">Battery %1$s%% · %2$s</string>
+    <string name="sys_language_title">Language</string>
+    <string name="sys_language_desc">Switch interface language instantly without restarting the daemon</string>
+    <string name="lang_system">Follow System</string>
+    <string name="sys_diag_title">Hardware &amp; Gadget Diagnostics</string>
+    <string name="diag_runtime">Runtime</string>
+    <string name="diag_engine">Engine</string>
+    <string name="diag_udc">UDC Controller</string>
+    <string name="diag_vid_pid">VID / PID</string>
+    <string name="diag_configfs">ConfigFS Functions</string>
+    <string name="diag_os_desc">OS Descriptors</string>
+    <string name="diag_hal">USB HAL</string>
+    <string name="diag_typec">Type-C Roles</string>
+    <string name="diag_pids">Process PIDs</string>
+    <string name="diag_standalone_mode">Standalone APK · v%1$s</string>
+
+    <!-- Toasts & Preview -->
+    <string name="toast_busy">Operation in progress…</string>
+    <string name="toast_done">Done</string>
+    <string name="toast_failed">Failed: %1$s</string>
+    <string name="toast_copied">Diagnostics copied</string>
+    <string name="toast_sent">Sent</string>
+    <string name="toast_starting">Starting GhostPort service…</string>
+    <string name="toast_mounting">Mounting virtual drive…</string>
+    <string name="toast_unmounting">Ejecting virtual drive…</string>
+    <string name="toast_switching">Switching USB mode…</string>
+    <string name="toast_enabling_hid">Enabling virtual input…</string>
+    <string name="toast_disabling_hid">Disabling virtual input…</string>
+    <string name="toast_restarting">Restarting service…</string>
+    <string name="demo_banner_label">Preview Mode</string>
+</resources>
