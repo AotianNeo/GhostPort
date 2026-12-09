@@ -130,7 +130,11 @@ public final class DaemonClient {
             o.put("drive_mode", driveMode != null ? driveMode : "auto");
             o.put("cdrom", "dvd".equals(driveMode));
             o.put("ro", ro);
-            o.put("strategy", strategy != null ? strategy : "pure");
+            String effStrategy = (strategy != null && !strategy.isEmpty()) ? strategy : "auto";
+            o.put("strategy", effStrategy);
+            if ("pure_bios".equals(effStrategy)) {
+                o.put("pure_bios", true);
+            }
             o.put("usb_speed", usbSpeed != null ? usbSpeed : "hs");
             o.put("engine", "auto");
             o.put("append", append);

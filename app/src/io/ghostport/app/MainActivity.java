@@ -101,12 +101,42 @@ public final class MainActivity extends Activity {
 
     private static final String[] MOD_KEYS = new String[]{"ctrl", "alt", "shift", "win"};
     private static final String[] MOD_LABELS = new String[]{"Ctrl", "Alt", "Shift", "Win/⌘"};
+    private static final long MODE_DEBOUNCE_MS = 150L;
+
+    private static final class PendingUsbTarget {
+        final String exclusiveAndroidMode; // "charging" | "ptp" | null (composite matrix)
+        final String netMode;              // "none" | "ncm" | "rndis"
+        final boolean adbOn;
+        final boolean mtpOn;
+        final String hidMode;              // "none" | "ptp" | "apple" | "mouse"
+        final boolean clearStorage;
+
+        PendingUsbTarget(String exclusiveAndroidMode, String netMode, boolean adbOn,
+                         boolean mtpOn, String hidMode, boolean clearStorage) {
+            this.exclusiveAndroidMode = exclusiveAndroidMode;
+            this.netMode = netMode;
+            this.adbOn = adbOn;
+            this.mtpOn = mtpOn;
+            this.hidMode = hidMode;
+            this.clearStorage = clearStorage;
+        }
+    }
 
     private final ExecutorService mExec = Executors.newFixedThreadPool(2);
+    private final ExecutorService mModeExec = Executors.newSingleThreadExecutor();
     private final ExecutorService mHidExec = Executors.newSingleThreadExecutor();
     private final Handler mUi = new Handler(Looper.getMainLooper());
     private DaemonClient mClient;
     private HidTouchStream mTouchStream;
+    private Toast mActiveToast;
+
+    private final Object mModeLock = new Object();
+    private PendingUsbTarget mPendingUsbTarget = null;
+    private boolean mModeInFlight = false;
+    private boolean mPendingReadyToFlush = false;
+    private boolean mStorageClearedOptimistically = false;
+    private long mModeMutationSeq = 0L;
+    private final Runnable mDispatchModeTarget = this::flushPendingUsbModeFromUi;
 
     private boolean mDemoMode = false;
     private int mCurrentTab = 0;       // 0=Boot, 1=Input, 2=System
@@ -145,7 +175,7 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             if (!mResumed || mDemoMode) return;
-            if (!mBusy && !mBootstrapping) {
+            if (!mBusy && !mBootstrapping && !isUsbModeTransitionPending()) {
                 refreshAll(false);
             }
             mUi.postDelayed(this, 2800L);
@@ -305,8 +335,14 @@ public final class MainActivity extends Activity {
         super.onDestroy();
         mUi.removeCallbacks(mAutoRefresh);
         mUi.removeCallbacks(mTelemetryTick);
+        mUi.removeCallbacks(mDispatchModeTarget);
+        if (mActiveToast != null) {
+            try { mActiveToast.cancel(); } catch (Throwable ignored) {}
+            mActiveToast = null;
+        }
         if (mTouchStream != null) mTouchStream.close();
         mExec.shutdownNow();
+        mModeExec.shutdownNow();
         mHidExec.shutdownNow();
     }
 
@@ -499,6 +535,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         plp.leftMargin = dp(10);
         mStatusPill.setLayoutParams(plp);
+        mStatusPill.setOnClickListener(v -> switchToTab(2));
         header.addView(mStatusPill);
 
         View spacer = new View(this);
@@ -564,13 +601,7 @@ public final class MainActivity extends Activity {
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            tv.setOnClickListener(v -> {
-                mCurrentTab = idx;
-                updateTabBarStyles();
-                if (idx == 2 && mDiagExpanded && !mDemoMode) fetchLogsAsync();
-                renderCurrentTab();
-                restartTelemetryLoopIfNeeded();
-            });
+            tv.setOnClickListener(v -> switchToTab(idx));
             mTabBtns[i] = tv;
             tabBar.addView(tv);
         }
@@ -591,6 +622,16 @@ public final class MainActivity extends Activity {
 
         setContentView(root);
         renderCurrentTab();
+    }
+
+    private void switchToTab(int idx) {
+        if (idx < 0 || idx > 2) return;
+        if (mCurrentTab == idx) return;
+        mCurrentTab = idx;
+        updateTabBarStyles();
+        if (idx == 2 && mDiagExpanded && !mDemoMode) fetchLogsAsync();
+        renderCurrentTab();
+        restartTelemetryLoopIfNeeded();
     }
 
     private void updateTabBarStyles() {
@@ -645,12 +686,25 @@ public final class MainActivity extends Activity {
 
     private void refreshAll(boolean showToastOnErr) {
         if (mDemoMode || mBootstrapping) return;
+        final long seqAtStart;
+        synchronized (mModeLock) {
+            if (!showToastOnErr && (mModeInFlight || mPendingUsbTarget != null)) {
+                return;
+            }
+            seqAtStart = mModeMutationSeq;
+        }
         mExec.execute(() -> {
             DaemonClient.ApiResult st = mClient.getStatus();
             DaemonClient.ApiResult imgs = (st.ok && mCurrentTab == 0) ? mClient.listImages() : null;
             DaemonClient.ApiResult logs = (st.ok && mCurrentTab == 2 && mDiagExpanded) ? mClient.getLogs() : null;
 
             mUi.post(() -> {
+                synchronized (mModeLock) {
+                    if (mModeInFlight || mPendingUsbTarget != null || mModeMutationSeq != seqAtStart) {
+                        return;
+                    }
+                    mStorageClearedOptimistically = false;
+                }
                 if (!st.ok) {
                     if (!mBootAttempted) {
                         bootstrapDaemon(false);
@@ -764,8 +818,9 @@ public final class MainActivity extends Activity {
         if ("ncm".equals(netMode)) comboParts.add("NCM");
         else if ("rndis".equals(netMode)) comboParts.add("RNDIS");
         if (mtpActive) comboParts.add("MTP");
+        else if ("ptp".equals(mode)) comboParts.add("PTP");
         if (hidActive) comboParts.add("HID");
-        if (adbActive) comboParts.add("ADB");
+        if (adbActive && !"charging".equals(mode)) comboParts.add("ADB");
 
         if (comboParts.size() > 1) {
             StringBuilder sb = new StringBuilder();
@@ -788,14 +843,14 @@ public final class MainActivity extends Activity {
         } else if ("ncm".equals(mode) || "ncm".equals(netMode)) {
             txt = getString(R.string.status_ncm);
             col = C_CYAN;
-        } else if (adbActive) {
-            txt = getString(R.string.status_adb);
-            col = C_INDIGO;
         } else if ("mtp".equals(mode) || mtpActive) {
             txt = getString(R.string.status_mtp);
             col = C_INDIGO;
         } else if ("ptp".equals(mode)) {
             txt = getString(R.string.status_ptp);
+            col = C_INDIGO;
+        } else if (adbActive && !"charging".equals(mode)) {
+            txt = getString(R.string.status_adb);
             col = C_INDIGO;
         } else {
             txt = getString(chgSusp ? R.string.status_charge_paused : R.string.status_charging);
@@ -1236,25 +1291,7 @@ public final class MainActivity extends Activity {
                 getString(hidActive ? R.string.action_close : R.string.action_enable),
                 hidActive ? C_RED_BG : C_CYAN,
                 hidActive ? C_RED : C_WHITE);
-        toggleBtn.setOnClickListener(v -> {
-            if (mDemoMode) {
-                try {
-                    boolean next = !hidActive;
-                    mLastStatus.put("hid_active", next);
-                    mLastStatus.put("hid_mode", next ? mSelectedHidMode : "none");
-                    updateStatusPill();
-                    renderCurrentTab();
-                } catch (Exception ignored) {}
-                return;
-            }
-            if (hidActive) {
-                runAction(getString(R.string.toast_disabling_hid),
-                        () -> mClient.setHidEnabled(false, mSelectedHidMode, false));
-            } else {
-                runAction(getString(R.string.toast_enabling_hid),
-                        () -> mClient.setHidEnabled(true, mSelectedHidMode, hasActiveDrive));
-            }
-        });
+        toggleBtn.setOnClickListener(v -> onHidToggleTapped(!hidActive, mSelectedHidMode));
         hdrRow.addView(toggleBtn);
         topCard.addView(hdrRow);
 
@@ -1296,18 +1333,8 @@ public final class MainActivity extends Activity {
                     mTouchStream.setTargetPort("mouse".equals(mKey)
                             ? HidTouchStream.PORT_MOUSE : HidTouchStream.PORT_PRECISION);
                 }
-                if (mDemoMode) {
-                    try {
-                        mLastStatus.put("hid_mode", mKey);
-                        mLastStatus.put("hid_active", true);
-                        updateStatusPill();
-                    } catch (Exception ignored) {}
-                    renderCurrentTab();
-                    return;
-                }
-                if (hidActive) {
-                    runAction(getString(R.string.toast_enabling_hid),
-                            () -> mClient.setHidEnabled(true, mKey, hasActiveDrive));
+                if (hidActive || mDemoMode) {
+                    onHidToggleTapped(true, mKey);
                 } else {
                     renderCurrentTab();
                 }
@@ -2041,21 +2068,12 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         r1lp.topMargin = dp(8);
         row1.setLayoutParams(r1lp);
-        addCompositeToggleChip(row1, getString(R.string.sys_mode_ncm), "ncm".equals(netMode), C_GREEN, true, () -> {
-            JSONObject patch = new JSONObject();
-            try { patch.put("net", "ncm".equals(netMode) ? "none" : "ncm"); } catch (Exception ignored) {}
-            toggleCompositeAction(patch, "net_mode", "ncm".equals(netMode) ? "none" : "ncm");
-        });
-        addCompositeToggleChip(row1, getString(R.string.sys_mode_rndis), "rndis".equals(netMode), C_CYAN, true, () -> {
-            JSONObject patch = new JSONObject();
-            try { patch.put("net", "rndis".equals(netMode) ? "none" : "rndis"); } catch (Exception ignored) {}
-            toggleCompositeAction(patch, "net_mode", "rndis".equals(netMode) ? "none" : "rndis");
-        });
-        addCompositeToggleChip(row1, getString(R.string.sys_mode_adb), adbActive, C_INDIGO, false, () -> {
-            JSONObject patch = new JSONObject();
-            try { patch.put("adb", !adbActive); } catch (Exception ignored) {}
-            toggleCompositeAction(patch, "adb_active", !adbActive);
-        });
+        addCompositeToggleChip(row1, getString(R.string.sys_mode_ncm), "ncm".equals(netMode), C_GREEN, true,
+                () -> onNetModeChipTapped("ncm"));
+        addCompositeToggleChip(row1, getString(R.string.sys_mode_rndis), "rndis".equals(netMode), C_CYAN, true,
+                () -> onNetModeChipTapped("rndis"));
+        addCompositeToggleChip(row1, getString(R.string.sys_mode_adb), adbActive, C_INDIGO, false,
+                this::onAdbChipTapped);
         modeCard.addView(row1);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -2064,11 +2082,8 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         r2lp.topMargin = dp(8);
         row2.setLayoutParams(r2lp);
-        addCompositeToggleChip(row2, getString(R.string.sys_mode_mtp), mtpActive, C_INDIGO, true, () -> {
-            JSONObject patch = new JSONObject();
-            try { patch.put("mtp", !mtpActive); } catch (Exception ignored) {}
-            toggleCompositeAction(patch, "mtp_active", !mtpActive);
-        });
+        addCompositeToggleChip(row2, getString(R.string.sys_mode_mtp), mtpActive, C_INDIGO, true,
+                this::onMtpChipTapped);
         addModeChip(row2, "ptp", getString(R.string.sys_mode_ptp), "ptp".equals(activeMode), C_INDIGO, true);
         addModeChip(row2, "charging", getString(R.string.sys_mode_charging), "charging".equals(activeMode), C_AMBER, false);
         modeCard.addView(row2);
@@ -2345,16 +2360,237 @@ public final class MainActivity extends Activity {
         parent.addView(row);
     }
 
-    private void toggleCompositeAction(JSONObject patch, String demoKey, Object demoVal) {
-        if (mDemoMode) {
-            try {
-                mLastStatus.put(demoKey, demoVal);
-                updateStatusPill();
-                renderCurrentTab();
-            } catch (Exception ignored) {}
+    // ==================== Optimistic Coalescing USB Mode Controller ====================
+
+    private boolean isUsbModeTransitionPending() {
+        synchronized (mModeLock) {
+            return mModeInFlight || mPendingUsbTarget != null;
+        }
+    }
+
+    private boolean getPendingClearStorageFlag() {
+        synchronized (mModeLock) {
+            return mStorageClearedOptimistically
+                    || (mPendingUsbTarget != null && mPendingUsbTarget.clearStorage);
+        }
+    }
+
+    private void onNetModeChipTapped(String tappedNet) {
+        String curNet = mLastStatus.optString("net_mode", "none");
+        boolean curAdb = mLastStatus.optBoolean("adb_active", false);
+        boolean curMtp = mLastStatus.optBoolean("mtp_active", false);
+        boolean curHidOn = mLastStatus.optBoolean("hid_active", false);
+        String curHid = curHidOn ? mLastStatus.optString("hid_mode", "none") : "none";
+        String nextNet = tappedNet.equals(curNet) ? "none" : tappedNet;
+        String nextHid = "apple".equals(curHid) ? "none" : curHid;
+        enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                null, nextNet, curAdb, curMtp, nextHid, getPendingClearStorageFlag()));
+    }
+
+    private void onAdbChipTapped() {
+        String curNet = mLastStatus.optString("net_mode", "none");
+        boolean curAdb = mLastStatus.optBoolean("adb_active", false);
+        boolean curMtp = mLastStatus.optBoolean("mtp_active", false);
+        boolean curHidOn = mLastStatus.optBoolean("hid_active", false);
+        String curHid = curHidOn ? mLastStatus.optString("hid_mode", "none") : "none";
+        boolean nextAdb = !curAdb;
+        String nextHid = (nextAdb && "apple".equals(curHid)) ? "none" : curHid;
+        enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                null, curNet, nextAdb, curMtp, nextHid, getPendingClearStorageFlag()));
+    }
+
+    private void onMtpChipTapped() {
+        String curNet = mLastStatus.optString("net_mode", "none");
+        boolean curAdb = mLastStatus.optBoolean("adb_active", false);
+        boolean curMtp = mLastStatus.optBoolean("mtp_active", false);
+        boolean curHidOn = mLastStatus.optBoolean("hid_active", false);
+        String curHid = curHidOn ? mLastStatus.optString("hid_mode", "none") : "none";
+        boolean nextMtp = !curMtp;
+        String nextHid = (nextMtp && "apple".equals(curHid)) ? "none" : curHid;
+        enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                null, curNet, curAdb, nextMtp, nextHid, getPendingClearStorageFlag()));
+    }
+
+    private void onExclusiveModeChipTapped(String modeKey) {
+        boolean curAdb = mLastStatus.optBoolean("adb_active", false);
+        enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                modeKey, "none", curAdb, false, "none", true));
+    }
+
+    private void onHidToggleTapped(boolean enable, String modeKey) {
+        String curNet = mLastStatus.optString("net_mode", "none");
+        boolean curAdb = mLastStatus.optBoolean("adb_active", false);
+        boolean curMtp = mLastStatus.optBoolean("mtp_active", false);
+        if (!enable) {
+            enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                    null, curNet, curAdb, curMtp, "none", getPendingClearStorageFlag()));
             return;
         }
-        runAction(getString(R.string.toast_switching), () -> mClient.updateComposite(patch));
+        String wantMode = (modeKey != null && !modeKey.isEmpty()) ? modeKey : "ptp";
+        if ("apple".equals(wantMode)) {
+            // Apple Magic Trackpad 2 (05AC:0265) is strictly standalone
+            enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                    null, "none", false, false, "apple", true));
+        } else {
+            enqueueOptimisticUsbTarget(new PendingUsbTarget(
+                    null, curNet, curAdb, curMtp, wantMode, getPendingClearStorageFlag()));
+        }
+    }
+
+    private void clearMountedLunBadgesInMemory() {
+        if (mLastImages == null) return;
+        for (int i = 0; i < mLastImages.length(); i++) {
+            JSONObject img = mLastImages.optJSONObject(i);
+            if (img != null && img.optInt("mounted_lun", -1) >= 0) {
+                try { img.put("mounted_lun", -1); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void applyOptimisticTargetToStatus(PendingUsbTarget t) {
+        try {
+            if (t.clearStorage) {
+                mLastStatus.put("luns", new JSONArray());
+                mLastStatus.put("mount_active", false);
+                clearMountedLunBadgesInMemory();
+            }
+            mLastStatus.put("net_mode", t.netMode);
+            if (!"ncm".equals(t.netMode)) mLastStatus.put("ncm_ip", "");
+            if (!"rndis".equals(t.netMode)) mLastStatus.put("rndis_ip", "");
+            mLastStatus.put("adb_active", t.adbOn);
+            mLastStatus.put("mtp_active", t.mtpOn);
+            boolean hidOn = !"none".equals(t.hidMode);
+            mLastStatus.put("hid_active", hidOn);
+            mLastStatus.put("hid_mode", t.hidMode);
+            if (hidOn) {
+                mSelectedHidMode = t.hidMode;
+                int port = "mouse".equals(t.hidMode) ? HidTouchStream.PORT_MOUSE : HidTouchStream.PORT_PRECISION;
+                mLastStatus.put("hid_stream_port", port);
+                if (mTouchStream != null) mTouchStream.setTargetPort(port);
+            }
+
+            if ("charging".equals(t.exclusiveAndroidMode)) {
+                mLastStatus.put("active_mode", "charging");
+            } else if ("ptp".equals(t.exclusiveAndroidMode)) {
+                mLastStatus.put("active_mode", "ptp");
+            } else {
+                JSONArray luns = mLastStatus.optJSONArray("luns");
+                int lunCount = luns != null ? luns.length() : 0;
+                List<String> parts = new ArrayList<>();
+                if (lunCount > 0) {
+                    JSONObject first = luns.optJSONObject(0);
+                    parts.add(first != null ? first.optString("drive_mode", "hdd") : "hdd");
+                }
+                if (!"none".equals(t.netMode)) parts.add(t.netMode);
+                if (t.mtpOn) parts.add("mtp");
+                if (hidOn) parts.add(t.hidMode);
+                if (t.adbOn) parts.add("adb");
+
+                String modeName;
+                if (parts.size() > 1) {
+                    modeName = TextUtils.join("+", parts);
+                } else if (lunCount > 0) {
+                    modeName = "bootable_msc";
+                } else if (hidOn) {
+                    modeName = "hid";
+                } else if (!"none".equals(t.netMode)) {
+                    modeName = t.netMode;
+                } else if (t.mtpOn) {
+                    modeName = "mtp";
+                } else if (t.adbOn) {
+                    modeName = "adb";
+                } else {
+                    modeName = "charging";
+                }
+                mLastStatus.put("active_mode", modeName);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void enqueueOptimisticUsbTarget(PendingUsbTarget next) {
+        applyOptimisticTargetToStatus(next);
+        updateStatusPill();
+        renderCurrentTab();
+        if (mDemoMode) {
+            return;
+        }
+        synchronized (mModeLock) {
+            mModeMutationSeq++;
+            if (next.clearStorage) {
+                mStorageClearedOptimistically = true;
+            }
+            mPendingUsbTarget = next;
+            mPendingReadyToFlush = false;
+        }
+        mUi.removeCallbacks(mDispatchModeTarget);
+        mUi.postDelayed(mDispatchModeTarget, MODE_DEBOUNCE_MS);
+    }
+
+    private void flushPendingUsbModeFromUi() {
+        final PendingUsbTarget toRun;
+        synchronized (mModeLock) {
+            if (mPendingUsbTarget == null) return;
+            if (mModeInFlight) {
+                mPendingReadyToFlush = true;
+                return;
+            }
+            toRun = mPendingUsbTarget;
+            mPendingUsbTarget = null;
+            mPendingReadyToFlush = false;
+            mModeInFlight = true;
+        }
+        mModeExec.execute(() -> executeUsbTargetWorker(toRun));
+    }
+
+    private void executeUsbTargetWorker(PendingUsbTarget initial) {
+        PendingUsbTarget current = initial;
+        while (current != null) {
+            DaemonClient.ApiResult res = performUsbTargetRpc(current);
+            if (!res.ok) {
+                final String err = res.error != null ? res.error : "error";
+                mUi.post(() -> toast(getString(R.string.toast_failed, err)));
+            } else if (current.clearStorage || current.exclusiveAndroidMode != null) {
+                synchronized (mModeLock) {
+                    if (mPendingUsbTarget == null || !mPendingUsbTarget.clearStorage) {
+                        mStorageClearedOptimistically = false;
+                    }
+                }
+            }
+            synchronized (mModeLock) {
+                if (mPendingUsbTarget != null && mPendingReadyToFlush) {
+                    current = mPendingUsbTarget;
+                    mPendingUsbTarget = null;
+                    mPendingReadyToFlush = false;
+                } else if (mPendingUsbTarget != null) {
+                    mModeInFlight = false;
+                    current = null;
+                } else {
+                    mModeInFlight = false;
+                    current = null;
+                    mUi.post(() -> refreshAll(false));
+                }
+            }
+        }
+    }
+
+    private DaemonClient.ApiResult performUsbTargetRpc(PendingUsbTarget target) {
+        if (target.exclusiveAndroidMode != null) {
+            return mClient.setMode(target.exclusiveAndroidMode);
+        }
+        try {
+            JSONObject patch = new JSONObject();
+            patch.put("net", target.netMode);
+            patch.put("adb", target.adbOn);
+            patch.put("mtp", target.mtpOn);
+            patch.put("hid_mode", target.hidMode);
+            if (target.clearStorage) {
+                patch.put("storage", false);
+            }
+            return mClient.updateComposite(patch);
+        } catch (Exception e) {
+            return new DaemonClient.ApiResult(false, 0, null, e.getMessage());
+        }
     }
 
     private void addCompositeToggleChip(LinearLayout parent, String label, boolean active, int accent,
@@ -2388,17 +2624,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         if (addRightMargin) lp.rightMargin = dp(8);
         chip.setLayoutParams(lp);
-        chip.setOnClickListener(v -> {
-            if (mDemoMode) {
-                try {
-                    mLastStatus.put("active_mode", modeKey);
-                    updateStatusPill();
-                    renderCurrentTab();
-                } catch (Exception ignored) {}
-                return;
-            }
-            runAction(getString(R.string.toast_switching), () -> mClient.setMode(modeKey));
-        });
+        chip.setOnClickListener(v -> onExclusiveModeChipTapped(modeKey));
         parent.addView(chip);
     }
 
@@ -2436,7 +2662,7 @@ public final class MainActivity extends Activity {
         final boolean[] rwEnabled = new boolean[]{!"fat32".equals(recMode) && !"dvd".equals(recMode) && !defaultIso};
         final boolean[] usb3Enabled = new boolean[]{false};
         final boolean[] appendEnabled = new boolean[]{false};
-        final boolean[] compositeEnabled = new boolean[]{false};
+        final boolean[] pureBiosEnabled = new boolean[]{false};
 
         final LinearLayout[] modeCards = new LinearLayout[3];
         final TextView[] modeChecks = new TextView[3];
@@ -2543,8 +2769,8 @@ public final class MainActivity extends Activity {
                 getString(R.string.adv_append_title), getString(R.string.adv_append_desc),
                 appendEnabled[0], v -> appendEnabled[0] = v);
         addDialogSwitch(advBox,
-                getString(R.string.adv_composite_title), getString(R.string.adv_composite_desc),
-                compositeEnabled[0], v -> compositeEnabled[0] = v);
+                getString(R.string.adv_pure_bios_title), getString(R.string.adv_pure_bios_desc),
+                pureBiosEnabled[0], v -> pureBiosEnabled[0] = v);
 
         final AlertDialog[] dlgRef = new AlertDialog[1];
         TextView delLink = new TextView(this);
@@ -2574,7 +2800,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton(getString(R.string.action_mount_now), (d, w) -> {
                     String dm = selectedMode[0];
                     boolean ro = "dvd".equals(dm) || !rwEnabled[0];
-                    String strategy = compositeEnabled[0] ? "composite" : "pure";
+                    String strategy = pureBiosEnabled[0] ? "pure_bios" : "auto";
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
                     boolean append = appendEnabled[0];
                     int targetLun = append ? findFirstFreeLun() : 0;
@@ -2646,11 +2872,7 @@ public final class MainActivity extends Activity {
         };
         final boolean[] rwEnabled = new boolean[]{false};
         final boolean[] usb3Enabled = new boolean[]{false};
-        final String[] comboNet = new String[]{mLastStatus.optString("net_mode", "none")};
-        final boolean[] comboAdb = new boolean[]{mLastStatus.optBoolean("adb_active", false)};
-        final boolean[] comboPtp = new boolean[]{
-                mLastStatus.optBoolean("hid_active", false) && "ptp".equals(mLastStatus.optString("hid_mode", ""))
-        };
+        final boolean[] pureBiosEnabled = new boolean[]{false};
 
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
@@ -2761,23 +2983,34 @@ public final class MainActivity extends Activity {
                 rwEnabled[0], v -> rwEnabled[0] = v);
         box.addView(vRwBox);
 
-        // 2.8 Multi-Mode USB Composite Chips (NCM · RNDIS · ADB · Win PTP)
-        addCompositeCoEnableRow(box, comboNet, comboAdb, comboPtp);
+        // 3. Collapsible Advanced Options Drawer (collapsed by default)
+        final TextView advToggle = new TextView(this);
+        advToggle.setText(getString(R.string.adv_options_closed));
+        advToggle.setTextColor(C_MUTED);
+        advToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        advToggle.setTypeface(Typeface.DEFAULT_BOLD);
+        advToggle.setPadding(dp(2), dp(10), dp(2), dp(6));
+        box.addView(advToggle);
 
-        // 3. Clean Options
-        LinearLayout optBox = new LinearLayout(this);
-        optBox.setOrientation(LinearLayout.VERTICAL);
-        optBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER));
-        optBox.setPadding(dp(12), dp(6), dp(12), dp(6));
-        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        olp.topMargin = dp(10);
-        optBox.setLayoutParams(olp);
+        final LinearLayout advBox = new LinearLayout(this);
+        advBox.setOrientation(LinearLayout.VERTICAL);
+        advBox.setVisibility(View.GONE);
+        advBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER));
+        advBox.setPadding(dp(12), dp(8), dp(12), dp(8));
 
-        addDialogSwitch(optBox,
+        addDialogSwitch(advBox,
                 getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
                 usb3Enabled[0], v -> usb3Enabled[0] = v);
-        box.addView(optBox);
+        addDialogSwitch(advBox,
+                getString(R.string.adv_pure_bios_title), getString(R.string.adv_pure_bios_desc),
+                pureBiosEnabled[0], v -> pureBiosEnabled[0] = v);
+        box.addView(advBox);
+
+        advToggle.setOnClickListener(v -> {
+            boolean show = advBox.getVisibility() != View.VISIBLE;
+            advBox.setVisibility(show ? View.VISIBLE : View.GONE);
+            advToggle.setText(getString(show ? R.string.adv_options_open : R.string.adv_options_closed));
+        });
 
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.card_ventoy_title))
@@ -2787,14 +3020,11 @@ public final class MainActivity extends Activity {
                         toast(getString(R.string.ventoy_install_first));
                         return;
                     }
-                    boolean hasExtras = !"none".equals(comboNet[0]) || comboAdb[0] || comboPtp[0];
-                    String strategy = hasExtras ? "composite" : "pure";
+                    String strategy = pureBiosEnabled[0] ? "pure_bios" : "auto";
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
                     boolean ro = !rwEnabled[0];
-                    String hidVal = comboPtp[0] ? "ptp" : "none";
                     runAction(getString(R.string.toast_mounting),
-                            () -> mClient.mountWithExtras(selectedDir[0], 0, "ventoy", ro, strategy, usbSpeed, false,
-                                    comboNet[0], comboAdb[0], false, hidVal));
+                            () -> mClient.mount(selectedDir[0], 0, "ventoy", ro, strategy, usbSpeed, false));
                 })
                 .setNegativeButton(getString(R.string.action_cancel), null);
         dlgRef[0] = builder.show();
@@ -2808,11 +3038,7 @@ public final class MainActivity extends Activity {
         final boolean[] rwEnabled = new boolean[]{true};
         final boolean[] usb3Enabled = new boolean[]{false};
         final boolean[] appendEnabled = new boolean[]{false};
-        final String[] comboNet = new String[]{mLastStatus.optString("net_mode", "none")};
-        final boolean[] comboAdb = new boolean[]{mLastStatus.optBoolean("adb_active", false)};
-        final boolean[] comboPtp = new boolean[]{
-                mLastStatus.optBoolean("hid_active", false) && "ptp".equals(mLastStatus.optString("hid_mode", ""))
-        };
+        final boolean[] pureBiosEnabled = new boolean[]{false};
 
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
@@ -2939,9 +3165,6 @@ public final class MainActivity extends Activity {
                 rwEnabled[0], v -> rwEnabled[0] = v);
         box.addView(rwBox);
 
-        // 2.8 Multi-Mode USB Composite Chips (NCM · RNDIS · ADB · Win PTP)
-        addCompositeCoEnableRow(box, comboNet, comboAdb, comboPtp);
-
         // 3. Collapsible Advanced Options
         final TextView advToggle = new TextView(this);
         advToggle.setText(getString(R.string.adv_options_closed));
@@ -2963,6 +3186,9 @@ public final class MainActivity extends Activity {
         addDialogSwitch(advBox,
                 getString(R.string.adv_append_title), getString(R.string.adv_append_desc),
                 appendEnabled[0], v -> appendEnabled[0] = v);
+        addDialogSwitch(advBox,
+                getString(R.string.adv_pure_bios_title), getString(R.string.adv_pure_bios_desc),
+                pureBiosEnabled[0], v -> pureBiosEnabled[0] = v);
         box.addView(advBox);
 
         advToggle.setOnClickListener(v -> {
@@ -2975,77 +3201,16 @@ public final class MainActivity extends Activity {
                 .setTitle(getString(R.string.folder_dialog_title))
                 .setView(sv)
                 .setPositiveButton(getString(R.string.action_mount_folder), (d, w) -> {
-                    boolean hasExtras = !"none".equals(comboNet[0]) || comboAdb[0] || comboPtp[0];
-                    String strategy = hasExtras ? "composite" : "pure";
+                    String strategy = pureBiosEnabled[0] ? "pure_bios" : "auto";
                     String usbSpeed = usb3Enabled[0] ? "ss" : "hs";
                     boolean append = appendEnabled[0];
                     int targetLun = append ? findFirstFreeLun() : 0;
                     boolean ro = !rwEnabled[0];
-                    String hidVal = comboPtp[0] ? "ptp" : "none";
                     runAction(getString(R.string.toast_mounting),
-                            () -> mClient.mountWithExtras(selectedDir[0], targetLun, selectedFs[0], ro, strategy, usbSpeed, append,
-                                    comboNet[0], comboAdb[0], false, hidVal));
+                            () -> mClient.mount(selectedDir[0], targetLun, selectedFs[0], ro, strategy, usbSpeed, append));
                 })
                 .setNegativeButton(getString(R.string.action_cancel), null)
                 .show();
-    }
-
-    private void addCompositeCoEnableRow(LinearLayout parent, final String[] comboNet,
-                                         final boolean[] comboAdb, final boolean[] comboPtp) {
-        TextView lbl = new TextView(this);
-        lbl.setText(getString(R.string.combo_with_label));
-        lbl.setTextColor(C_MUTED);
-        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        lbl.setTypeface(Typeface.DEFAULT_BOLD);
-        lbl.setPadding(0, dp(10), 0, dp(6));
-        parent.addView(lbl);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-
-        final TextView[] chips = new TextView[4];
-        final String[] labels = new String[]{"NCM", "RNDIS", "ADB", "Win PTP"};
-        final int[] accents = new int[]{C_GREEN, C_CYAN, C_INDIGO, C_CYAN};
-
-        final Runnable refreshChips = () -> {
-            boolean[] states = new boolean[]{
-                    "ncm".equals(comboNet[0]),
-                    "rndis".equals(comboNet[0]),
-                    comboAdb[0],
-                    comboPtp[0]
-            };
-            for (int i = 0; i < 4; i++) {
-                boolean on = states[i];
-                chips[i].setText(on ? ("✓ " + labels[i]) : labels[i]);
-                chips[i].setTextColor(on ? C_WHITE : C_TEXT);
-                chips[i].setBackground(makeRounded(
-                        on ? accents[i] : C_SURFACE_ALT, dp(9), dp(1), on ? accents[i] : C_BORDER_STRONG));
-            }
-        };
-
-        for (int i = 0; i < 4; i++) {
-            final int idx = i;
-            TextView tv = new TextView(this);
-            tv.setGravity(Gravity.CENTER);
-            tv.setSingleLine(true);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            tv.setTypeface(Typeface.DEFAULT_BOLD);
-            tv.setPadding(dp(4), dp(8), dp(4), dp(8));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < 3) lp.rightMargin = dp(6);
-            tv.setLayoutParams(lp);
-            tv.setOnClickListener(v -> {
-                if (idx == 0) comboNet[0] = "ncm".equals(comboNet[0]) ? "none" : "ncm";
-                else if (idx == 1) comboNet[0] = "rndis".equals(comboNet[0]) ? "none" : "rndis";
-                else if (idx == 2) comboAdb[0] = !comboAdb[0];
-                else if (idx == 3) comboPtp[0] = !comboPtp[0];
-                refreshChips.run();
-            });
-            chips[i] = tv;
-            row.addView(tv);
-        }
-        refreshChips.run();
-        parent.addView(row);
     }
 
     private void addQuickFolderChips(LinearLayout parent, final String[] selectedDir, final TextView dirPathTv) {
@@ -3756,7 +3921,23 @@ public final class MainActivity extends Activity {
     }
 
     private void toast(String msg) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        if (msg == null || msg.isEmpty()) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mUi.post(() -> showToastOnUi(msg));
+        } else {
+            showToastOnUi(msg);
+        }
+    }
+
+    private void showToastOnUi(String msg) {
+        try {
+            if (mActiveToast != null) {
+                mActiveToast.cancel();
+            }
+            mActiveToast = Toast.makeText(this, msg, Toast.LENGTH_SHORT);
+            mActiveToast.show();
+        } catch (Throwable ignored) {
+        }
     }
 
     private static String formatSize(long bytes) {

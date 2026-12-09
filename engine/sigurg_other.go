@@ -3,11 +3,18 @@
 package main
 
 import (
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
 
+func kickThread(tid int) {}
+
 func rawBulkRead(fd int, buf []byte) (int, error) {
+	return rawBulkReadTracked(fd, buf, nil)
+}
+
+func rawBulkReadTracked(fd int, buf []byte, activeTid *atomic.Int32) (int, error) {
 	var ptr uintptr
 	var zero byte
 	if len(buf) > 0 {
@@ -23,6 +30,10 @@ func rawBulkRead(fd int, buf []byte) (int, error) {
 }
 
 func rawBulkWrite(fd int, buf []byte) (int, error) {
+	return rawBulkWriteTracked(fd, buf, nil)
+}
+
+func rawBulkWriteTracked(fd int, buf []byte, activeTid *atomic.Int32) (int, error) {
 	var ptr uintptr
 	var zero byte
 	if len(buf) > 0 {

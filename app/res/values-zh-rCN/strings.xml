@@ -89,6 +89,8 @@
     <string name="adv_append_desc">保留当前已挂载的驱动器，同时追加新的虚拟磁盘</string>
     <string name="adv_composite_title">保持键鼠在线（复合模式）</string>
     <string name="adv_composite_desc">同时暴露虚拟启动盘与 HID 触控键鼠，装机时无需拔插</string>
+    <string name="adv_pure_bios_title">纯净单盘兼容模式（老旧主板 BIOS）</string>
+    <string name="adv_pure_bios_desc">临时关闭 ADB、网络与键鼠复合接口，仅暴露单一启动盘</string>
     <string name="adv_delete_image">删除此镜像文件</string>
 
     <!-- 添加 / 删除 / 创建 / 目录弹窗 -->

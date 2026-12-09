@@ -89,6 +89,8 @@
     <string name="adv_append_desc">現在マウント中のドライブを維持したまま新しい LUN を追加します</string>
     <string name="adv_composite_title">入力デバイスを維持（複合モード）</string>
     <string name="adv_composite_desc">仮想ストレージと HID キーボード／トラックパッドを同時に公開します</string>
+    <string name="adv_pure_bios_title">純粋シングル起動モード（旧世代 BIOS 互換）</string>
+    <string name="adv_pure_bios_desc">ADB・ネットワーク・HID 複合インターフェースを一時解除し、起動ドライブのみを公開します</string>
     <string name="adv_delete_image">イメージファイルを削除</string>
 
     <!-- 追加 / 削除 / 作成 / フォルダダイアログ -->

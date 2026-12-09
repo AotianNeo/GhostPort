@@ -89,6 +89,8 @@
     <string name="adv_append_desc">Keep existing mounted LUNs active and attach alongside them</string>
     <string name="adv_composite_title">Keep Input Active (Composite)</string>
     <string name="adv_composite_desc">Expose virtual storage and HID keyboard/trackpad simultaneously</string>
+    <string name="adv_pure_bios_title">Legacy BIOS Pure-Boot Mode</string>
+    <string name="adv_pure_bios_desc">Temporarily detach ADB, network &amp; HID interfaces for old BIOSes</string>
     <string name="adv_delete_image">Delete Image File</string>
 
     <!-- Add / Delete / Create / Folders Dialogs -->

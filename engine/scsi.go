@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // ==================== SCSI / USB BOT Constants ====================
@@ -78,49 +80,116 @@ type bulkTransport interface {
 }
 
 type ffsTransport struct {
-	epIn     int
-	epOut    int
-	stopping *atomic.Bool
+	epIn      int
+	epOut     int
+	stopping  *atomic.Bool
+	activeTid *atomic.Int32
 }
 
-func (t *ffsTransport) readOut(buf []byte) (int, error) { return rawBulkRead(t.epOut, buf) }
-func (t *ffsTransport) writeIn(buf []byte) error        { return writeBulkAll(t.epIn, buf) }
-func (t *ffsTransport) haltIn()                         { haltEndpoint(t.epIn, true) }
-func (t *ffsTransport) haltOut()                        { haltEndpoint(t.epOut, false) }
-func (t *ffsTransport) isStopping() bool                { return t.stopping.Load() }
+func (t *ffsTransport) readOut(buf []byte) (int, error) {
+	if t.epOut < 0 {
+		return -1, syscall.ESHUTDOWN
+	}
+	return rawBulkReadTracked(t.epOut, buf, t.activeTid)
+}
+func (t *ffsTransport) writeIn(buf []byte) error {
+	if t.epIn < 0 {
+		return syscall.ESHUTDOWN
+	}
+	return writeBulkAllTracked(t.epIn, buf, t.activeTid)
+}
+func (t *ffsTransport) haltIn() {
+	if t.epIn >= 0 {
+		haltEndpoint(t.epIn, true)
+	}
+}
+func (t *ffsTransport) haltOut() {
+	if t.epOut >= 0 {
+		haltEndpoint(t.epOut, false)
+	}
+}
+func (t *ffsTransport) isStopping() bool { return t.stopping.Load() }
 
 // ==================== BOT / SCSI Engine ====================
 
 type botEngine struct {
-	ep0Fd int
-	tr    bulkTransport
+	ep0Fd  int
+	ffsDir string // non-empty in production FunctionFS mode -> dynamic ep1/ep2 open on ENABLE, close on DISABLE/UNBIND
+	tr     bulkTransport
 
 	luns    []*lunUnit
 	maxLun  byte
 	verbose bool
 
-	stateMu   sync.Mutex
-	stateCond *sync.Cond
-	enabled   bool
-	stopping  atomic.Bool
+	stateMu           sync.Mutex
+	stateCond         *sync.Cond
+	enabled           bool
+	enableGen         uint64
+	bulkSessionActive bool
+	stopping          atomic.Bool
+	bulkTid           atomic.Int32
 
 	ioBuf []byte
 }
 
 func (e *botEngine) setEnabled(en bool) {
 	e.stateMu.Lock()
+	if en {
+		e.enableGen++
+	}
 	e.enabled = en
 	e.stateCond.Broadcast()
 	e.stateMu.Unlock()
 }
 
-func (e *botEngine) waitEnabled() bool {
+func (e *botEngine) deactivateAndCloseEndpoints() {
+	e.setEnabled(false)
+	if e.ffsDir == "" {
+		return
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		e.stateMu.Lock()
+		active := e.bulkSessionActive
+		e.stateMu.Unlock()
+		if !active {
+			return
+		}
+		if tid := e.bulkTid.Load(); tid > 0 {
+			kickThread(int(tid))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (e *botEngine) isGenActive(gen uint64) bool {
+	if e.stopping.Load() {
+		return false
+	}
+	e.stateMu.Lock()
+	active := e.enabled && e.enableGen == gen
+	e.stateMu.Unlock()
+	return active
+}
+
+func (e *botEngine) waitEnabledGen(lastGen uint64) (uint64, bool) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	for !e.enabled && !e.stopping.Load() {
+	for (!e.enabled || e.enableGen <= lastGen) && !e.stopping.Load() {
 		e.stateCond.Wait()
 	}
-	return !e.stopping.Load()
+	if e.stopping.Load() {
+		return 0, false
+	}
+	e.bulkSessionActive = true
+	return e.enableGen, true
+}
+
+func (e *botEngine) finishBulkSession() {
+	e.stateMu.Lock()
+	e.bulkSessionActive = false
+	e.stateCond.Broadcast()
+	e.stateMu.Unlock()
 }
 
 func (e *botEngine) resetAllLuns() {
@@ -142,49 +211,102 @@ func (e *botEngine) syncAllLuns() {
 func (e *botEngine) runBulkLoop() {
 	// Rule: 1024-byte CBW buffer tolerates 64B/512B/1024B endpoint transfers cleanly
 	var cbw [1024]byte
+	var lastGen uint64
 	for !e.stopping.Load() {
-		if !e.waitEnabled() {
+		curGen, ok := e.waitEnabledGen(lastGen)
+		if !ok {
 			return
 		}
-		n, err := e.tr.readOut(cbw[:])
-		if err != nil {
-			if e.stopping.Load() {
-				return
-			}
-			if errors.Is(err, syscall.ESHUTDOWN) || errors.Is(err, syscall.ECONNRESET) ||
-				errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.EAGAIN) ||
-				errors.Is(err, syscall.EINTR) {
+		lastGen = curGen
+
+		// Dynamic FunctionFS endpoint ownership: ONLY open ep1/ep2 upon FUNCTIONFS_ENABLE
+		// and ALWAYS close them immediately upon FUNCTIONFS_DISABLE/FUNCTIONFS_UNBIND/ESHUTDOWN
+		// so kernel functionfs_unbind() NEVER deadlocks holding gi->lock!
+		var ft *ffsTransport
+		if e.ffsDir != "" {
+			if !e.isGenActive(curGen) {
+				e.finishBulkSession()
 				continue
 			}
-			log.Printf("[bulk] cbw read error: %v", err)
-			continue
-		}
-		if n < cbwSize {
-			log.Printf("[bulk] short CBW length=%d, stalling bulk endpoints", n)
-			e.tr.haltIn()
-			e.tr.haltOut()
-			continue
-		}
-		sig := binary.LittleEndian.Uint32(cbw[0:4])
-		if sig != cbwSignature {
-			log.Printf("[bulk] invalid CBW signature=0x%08x (len=%d)", sig, n)
-			e.tr.haltIn()
-			e.tr.haltOut()
-			continue
+			epInFd, err := syscall.Open(filepath.Join(e.ffsDir, "ep1"), syscall.O_RDWR, 0)
+			if err != nil {
+				if !e.stopping.Load() && e.isGenActive(curGen) {
+					log.Printf("[bulk] open ep1 failed: %v", err)
+				}
+				e.finishBulkSession()
+				continue
+			}
+			if !e.isGenActive(curGen) {
+				_ = syscall.Close(epInFd)
+				e.finishBulkSession()
+				continue
+			}
+			epOutFd, err := syscall.Open(filepath.Join(e.ffsDir, "ep2"), syscall.O_RDWR, 0)
+			if err != nil {
+				_ = syscall.Close(epInFd)
+				if !e.stopping.Load() && e.isGenActive(curGen) {
+					log.Printf("[bulk] open ep2 failed: %v", err)
+				}
+				e.finishBulkSession()
+				continue
+			}
+			ft = &ffsTransport{epIn: epInFd, epOut: epOutFd, stopping: &e.stopping, activeTid: &e.bulkTid}
+			e.tr = ft
 		}
 
-		tag := binary.LittleEndian.Uint32(cbw[4:8])
-		dataLen := binary.LittleEndian.Uint32(cbw[8:12])
-		flags := cbw[12]
-		lunIdx := int(cbw[13] & 0x0F)
-		cbLen := int(cbw[14] & 0x1F)
-		if cbLen == 0 || cbLen > 16 {
-			cbLen = 16
-		}
-		cdb := cbw[15 : 15+16]
-		dirIn := (flags & 0x80) != 0
+		for e.isGenActive(curGen) {
+			n, err := e.tr.readOut(cbw[:])
+			if err != nil {
+				if e.stopping.Load() || !e.isGenActive(curGen) {
+					break
+				}
+				if errors.Is(err, syscall.ESHUTDOWN) || errors.Is(err, syscall.ENODEV) ||
+					errors.Is(err, syscall.EBADF) {
+					// Endpoint was disabled/unbound by kernel -> close ep1/ep2 immediately and await next ENABLE!
+					break
+				}
+				if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+					errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
+					continue
+				}
+				log.Printf("[bulk] cbw read error: %v", err)
+				continue
+			}
+			if n < cbwSize {
+				log.Printf("[bulk] short CBW length=%d, stalling bulk endpoints", n)
+				e.tr.haltIn()
+				e.tr.haltOut()
+				continue
+			}
+			sig := binary.LittleEndian.Uint32(cbw[0:4])
+			if sig != cbwSignature {
+				log.Printf("[bulk] invalid CBW signature=0x%08x (len=%d)", sig, n)
+				e.tr.haltIn()
+				e.tr.haltOut()
+				continue
+			}
 
-		e.processCommand(tag, dataLen, dirIn, lunIdx, cbLen, cdb)
+			tag := binary.LittleEndian.Uint32(cbw[4:8])
+			dataLen := binary.LittleEndian.Uint32(cbw[8:12])
+			flags := cbw[12]
+			lunIdx := int(cbw[13] & 0x0F)
+			cbLen := int(cbw[14] & 0x1F)
+			if cbLen == 0 || cbLen > 16 {
+				cbLen = 16
+			}
+			cdb := cbw[15 : 15+16]
+			dirIn := (flags & 0x80) != 0
+
+			e.processCommand(tag, dataLen, dirIn, lunIdx, cbLen, cdb)
+		}
+
+		if ft != nil {
+			_ = syscall.Close(ft.epIn)
+			_ = syscall.Close(ft.epOut)
+			ft.epIn = -1
+			ft.epOut = -1
+		}
+		e.finishBulkSession()
 	}
 }
 

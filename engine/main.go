@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -176,13 +177,17 @@ func buildStrings() []byte {
 // rt_sigprocmask SIGURG masking) and sigurg_other.go.
 
 func writeBulkAll(fd int, buf []byte) error {
+	return writeBulkAllTracked(fd, buf, nil)
+}
+
+func writeBulkAllTracked(fd int, buf []byte, activeTid *atomic.Int32) error {
 	if len(buf) == 0 {
-		_, err := rawBulkWrite(fd, nil)
+		_, err := rawBulkWriteTracked(fd, nil, activeTid)
 		return err
 	}
 	off := 0
 	for off < len(buf) {
-		n, err := rawBulkWrite(fd, buf[off:])
+		n, err := rawBulkWriteTracked(fd, buf[off:], activeTid)
 		if err != nil {
 			return err
 		}
@@ -298,7 +303,7 @@ func (e *botEngine) runEp0Loop() {
 			log.Printf("[ep0] FUNCTIONFS_BIND")
 		case ffsEventUnbind:
 			log.Printf("[ep0] FUNCTIONFS_UNBIND")
-			e.setEnabled(false)
+			e.deactivateAndCloseEndpoints()
 			e.syncAllLuns()
 		case ffsEventEnable:
 			log.Printf("[ep0] FUNCTIONFS_ENABLE")
@@ -306,7 +311,7 @@ func (e *botEngine) runEp0Loop() {
 			e.setEnabled(true)
 		case ffsEventDisable:
 			log.Printf("[ep0] FUNCTIONFS_DISABLE")
-			e.setEnabled(false)
+			e.deactivateAndCloseEndpoints()
 			e.syncAllLuns()
 		case ffsEventSuspend:
 			if e.verbose {
@@ -449,33 +454,28 @@ func main() {
 		log.Fatalf("write strings to ep0 (%d bytes): %v", len(strs), err)
 	}
 
-	ep1Path := filepath.Join(*ffsDir, "ep1")
-	ep2Path := filepath.Join(*ffsDir, "ep2")
-	epInFd, err := syscall.Open(ep1Path, syscall.O_RDWR, 0)
-	if err != nil {
-		log.Fatalf("open %s: %v", ep1Path, err)
-	}
-	defer syscall.Close(epInFd)
+	// Do NOT open ep1/ep2 before FUNCTIONFS_ENABLE! Holding ep1/ep2 open across FUNCTIONFS_UNBIND
+	// deadlocks Linux f_fs.c functionfs_unbind() (gi->lock) when sharing a composite gadget with adbd.
+	usr1Ch := make(chan os.Signal, 4)
+	signal.Notify(usr1Ch, syscall.SIGUSR1)
+	go func() {
+		for range usr1Ch {
+		}
+	}()
 
-	epOutFd, err := syscall.Open(ep2Path, syscall.O_RDWR, 0)
-	if err != nil {
-		log.Fatalf("open %s: %v", ep2Path, err)
-	}
-	defer syscall.Close(epOutFd)
-
-	log.Printf("GhostPort v1.2.0 Go Storage Engine ready (maxLun=%d, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
+	log.Printf("GhostPort v1.2.1 Go Storage Engine ready (maxLun=%d, dynamic ep1/ep2, 8MiB read-ahead, OptiPlex-390 hardened)", maxIdx)
 	if *readyFile != "" {
 		_ = os.WriteFile(*readyFile, []byte("READY\n"), 0600)
 	}
 
 	eng := &botEngine{
 		ep0Fd:   ep0Fd,
+		ffsDir:  *ffsDir,
 		luns:    lunSlice,
 		maxLun:  byte(maxIdx),
 		verbose: *verbose,
 		ioBuf:   make([]byte, ioChunkBytes),
 	}
-	eng.tr = &ffsTransport{epIn: epInFd, epOut: epOutFd, stopping: &eng.stopping}
 	eng.stateCond = sync.NewCond(&eng.stateMu)
 
 	sigCh := make(chan os.Signal, 2)
@@ -495,7 +495,7 @@ func main() {
 	sig := <-sigCh
 	log.Printf("Received signal %v; flushing & shutting down GhostPort storage engine...", sig)
 	eng.stopping.Store(true)
-	eng.setEnabled(false)
+	eng.deactivateAndCloseEndpoints()
 	for _, u := range lunSlice {
 		if u != nil && u.backend != nil {
 			_ = u.backend.Close()
@@ -504,6 +504,7 @@ func main() {
 	if *readyFile != "" {
 		_ = os.Remove(*readyFile)
 	}
+	_ = syscall.Close(ep0Fd)
 	releaseWakeLock(storageWakeLockName)
 	os.Exit(0)
 }

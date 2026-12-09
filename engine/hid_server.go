@@ -362,6 +362,7 @@ func buildHidStrings(ifaceName string) []byte {
 type hidEngine struct {
 	ep0Fd     int
 	epInFd    int
+	ffsDir    string
 	profile   hidProfile
 	hidDesc   []byte
 	tokenFile string
@@ -370,6 +371,7 @@ type hidEngine struct {
 
 	enabled  atomic.Bool
 	stopping atomic.Bool
+	epInTid  atomic.Int32
 
 	epInMu   sync.Mutex
 	ctrlMu   sync.Mutex
@@ -379,7 +381,7 @@ type hidEngine struct {
 	clientMu   sync.Mutex
 	activeConn net.Conn
 
-	// Optional test override for Interrupt IN writes (nil in production -> rawBulkWrite(epInFd))
+	// Optional test override for Interrupt IN writes (nil in production -> rawBulkWriteTracked(epInFd))
 	writeReportFn func(pkt []byte) error
 }
 
@@ -394,6 +396,46 @@ func newHidEngine(ep0Fd, epInFd int, profile hidProfile, tokenFile string, verbo
 		startTime: time.Now(),
 		protocol:  1,
 	}
+}
+
+func (h *hidEngine) openEpIn() {
+	if h.ffsDir == "" {
+		return
+	}
+	h.epInMu.Lock()
+	defer h.epInMu.Unlock()
+	if h.epInFd >= 0 {
+		return
+	}
+	fd, err := syscall.Open(filepath.Join(h.ffsDir, "ep1"), syscall.O_RDWR, 0)
+	if err != nil {
+		log.Printf("[hid-ep1] open ep1 failed: %v", err)
+		return
+	}
+	h.epInFd = fd
+}
+
+func (h *hidEngine) closeEpIn() {
+	if h.ffsDir == "" {
+		return
+	}
+	// If sendReports() is blocked inside rawBulkWriteTracked(ep1), wake it via SIGUSR1 first
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for !h.epInMu.TryLock() {
+		if tid := h.epInTid.Load(); tid > 0 {
+			kickThread(int(tid))
+		}
+		if time.Now().After(deadline) {
+			h.epInMu.Lock()
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h.epInFd >= 0 {
+		_ = syscall.Close(h.epInFd)
+		h.epInFd = -1
+	}
+	h.epInMu.Unlock()
 }
 
 func (h *hidEngine) runEp0Loop() {
@@ -420,6 +462,7 @@ func (h *hidEngine) runEp0Loop() {
 		case ffsEventUnbind:
 			log.Printf("[hid-ep0] FUNCTIONFS_UNBIND")
 			h.enabled.Store(false)
+			h.closeEpIn()
 		case ffsEventEnable:
 			log.Printf("[hid-ep0] FUNCTIONFS_ENABLE (%s)", h.profile.ModeName())
 			h.profile.Reset()
@@ -427,10 +470,12 @@ func (h *hidEngine) runEp0Loop() {
 			h.idleRate = 0
 			h.protocol = 1
 			h.ctrlMu.Unlock()
+			h.openEpIn()
 			h.enabled.Store(true)
 		case ffsEventDisable:
 			log.Printf("[hid-ep0] FUNCTIONFS_DISABLE")
 			h.enabled.Store(false)
+			h.closeEpIn()
 		case ffsEventSuspend:
 			if h.verbose {
 				log.Printf("[hid-ep0] FUNCTIONFS_SUSPEND")
@@ -581,7 +626,10 @@ func (h *hidEngine) sendReports(pkts [][]byte) {
 		if h.writeReportFn != nil {
 			err = h.writeReportFn(pkt)
 		} else {
-			_, err = rawBulkWrite(h.epInFd, pkt)
+			if h.epInFd < 0 {
+				return
+			}
+			_, err = rawBulkWriteTracked(h.epInFd, pkt, &h.epInTid)
 		}
 		if err != nil {
 			if h.verbose {
@@ -762,12 +810,14 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 		log.Fatalf("write HID strings to ep0 (%d bytes): %v", len(strs), err)
 	}
 
-	ep1Path := filepath.Join(ffsDir, "ep1")
-	epInFd, err := syscall.Open(ep1Path, syscall.O_RDWR, 0)
-	if err != nil {
-		log.Fatalf("open %s: %v", ep1Path, err)
-	}
-	defer syscall.Close(epInFd)
+	// Do NOT open ep1 before FUNCTIONFS_ENABLE; close immediately on FUNCTIONFS_DISABLE/UNBIND
+	// to prevent Linux f_fs.c functionfs_unbind() gi->lock deadlocks in composite mode.
+	usr1Ch := make(chan os.Signal, 4)
+	signal.Notify(usr1Ch, syscall.SIGUSR1)
+	go func() {
+		for range usr1Ch {
+		}
+	}()
 
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", streamPort)
 	ln, err := net.Listen("tcp", listenAddr)
@@ -776,9 +826,10 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 	}
 	defer ln.Close()
 
-	eng := newHidEngine(ep0Fd, epInFd, profile, tokenFile, verbose)
+	eng := newHidEngine(ep0Fd, -1, profile, tokenFile, verbose)
+	eng.ffsDir = ffsDir
 
-	log.Printf("GhostPort v1.0.0 Precision HID Engine ready (mode=%s, reportDesc=%dB, polling=1000Hz, stream=%s)",
+	log.Printf("GhostPort v1.2.1 Precision HID Engine ready (mode=%s, dynamic ep1, reportDesc=%dB, polling=1000Hz, stream=%s)",
 		profile.ModeName(), len(rd), listenAddr)
 	if readyFile != "" {
 		_ = os.WriteFile(readyFile, []byte("READY\n"), 0600)
@@ -794,10 +845,12 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 	log.Printf("Received signal %v; shutting down GhostPort HID engine (%s)...", sig, profile.ModeName())
 	eng.stopping.Store(true)
 	eng.enabled.Store(false)
+	eng.closeEpIn()
 	_ = ln.Close()
 	if readyFile != "" {
 		_ = os.Remove(readyFile)
 	}
+	_ = syscall.Close(ep0Fd)
 	releaseWakeLock(hidWakeLockName)
 	os.Exit(0)
 }

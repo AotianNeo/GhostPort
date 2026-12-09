@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 // mockTransport captures SCSI Data-In & CSW replies for OptiPlex 390 compliance tests.
@@ -266,5 +268,69 @@ func TestVirtualFAT32AndFsckMsdos(t *testing.T) {
 			t.Fatalf("%s -n failed: %v\nOutput:\n%s", filepath.Base(fsckPath), err, string(out))
 		}
 		t.Logf("%s -n PASSED:\n%s", filepath.Base(fsckPath), string(out))
+	}
+}
+
+func TestBotEngineDynamicEnableDisableReenable(t *testing.T) {
+	ffsDir := t.TempDir()
+	ep1 := filepath.Join(ffsDir, "ep1")
+	ep2 := filepath.Join(ffsDir, "ep2")
+	if err := os.WriteFile(ep1, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ep2, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &botEngine{
+		ep0Fd:  -1,
+		ffsDir: ffsDir,
+		ioBuf:  make([]byte, 4096),
+	}
+	eng.stateCond = sync.NewCond(&eng.stateMu)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		eng.runBulkLoop()
+	}()
+
+	// Before FUNCTIONFS_ENABLE, endpoints must NOT be opened.
+	time.Sleep(20 * time.Millisecond)
+	eng.stateMu.Lock()
+	activeBefore := eng.bulkSessionActive
+	eng.stateMu.Unlock()
+	if activeBefore {
+		t.Fatalf("expected bulkSessionActive=false before FUNCTIONFS_ENABLE")
+	}
+
+	// Cycle ENABLE -> UNBIND/DISABLE twice to verify dynamic ep1/ep2 lifecycle under -race.
+	for cycle := 0; cycle < 2; cycle++ {
+		eng.setEnabled(true)
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			eng.stateMu.Lock()
+			active := eng.bulkSessionActive
+			eng.stateMu.Unlock()
+			if active {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		eng.deactivateAndCloseEndpoints()
+		eng.stateMu.Lock()
+		activeAfter := eng.bulkSessionActive
+		eng.stateMu.Unlock()
+		if activeAfter {
+			t.Fatalf("cycle %d: expected bulkSessionActive=false after deactivateAndCloseEndpoints", cycle)
+		}
+	}
+
+	eng.stopping.Store(true)
+	eng.deactivateAndCloseEndpoints()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("runBulkLoop did not exit cleanly after stop")
 	}
 }

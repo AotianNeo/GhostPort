@@ -89,6 +89,8 @@
     <string name="adv_append_desc">保留目前已掛載的磁碟機，並同時新增其他虛擬啟動碟</string>
     <string name="adv_composite_title">保持鍵鼠連線（複合模式）</string>
     <string name="adv_composite_desc">同時模擬虛擬啟動碟與免驅動程式 HID 鍵鼠觸控板</string>
+    <string name="adv_pure_bios_title">純淨單碟相容模式（老舊主機板 BIOS）</string>
+    <string name="adv_pure_bios_desc">暫時關閉 ADB、網路與鍵鼠複合介面，僅暴露單一啟動碟</string>
     <string name="adv_delete_image">刪除此映像檔</string>
 
     <!-- 新增 / 刪除 / 建立 / 資料夾對話框 -->

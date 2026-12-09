@@ -89,6 +89,8 @@
     <string name="adv_append_desc">기존 마운트된 LUN을 유지하면서 새 가상 드라이브를 함께 연결합니다</string>
     <string name="adv_composite_title">입력 장치 유지 (복합 모드)</string>
     <string name="adv_composite_desc">가상 저장소와 HID 키보드/터치패드를 동시에 노출합니다</string>
+    <string name="adv_pure_bios_title">순수 단일 디스크 호환 모드 (구형 메인보드 BIOS)</string>
+    <string name="adv_pure_bios_desc">구형 BIOS 호환을 위해 ADB·네트워크·HID 복합 인터페이스를 일시 분리하고 단일 부팅 디스크만 노출합니다</string>
     <string name="adv_delete_image">이미지 파일 삭제</string>
 
     <!-- 추가 / 삭제 / 생성 / 폴더 대화상자 -->
