@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
  * cgroup-escape supervisor, syncs Termux CLI wrappers, and waits for v1.0.0 RPC readiness.
  */
 public final class DaemonBootstrapper {
-    public static final String EXPECTED_VERSION = "1.2.1";
+    public static final String EXPECTED_VERSION = "1.3.0";
     private static final Object LOCK = new Object();
 
     private static final String[] SU_CANDIDATES = new String[]{
@@ -191,6 +191,10 @@ public final class DaemonBootstrapper {
                 + "for p in $(ps -ef | grep -E 'fixdd/service.sh|usbdeck/supervisor.sh|ghostport/supervisor.sh' | grep -v grep | awk '{print $2}'); do\n"
                 + "  kill -9 \"$p\" 2>/dev/null || true\n"
                 + "done\n"
+                + "for p in $(pidof ghostport-engine 2>/dev/null); do\n"
+                + "  kill -TERM \"$p\" 2>/dev/null || true\n"
+                + "done\n"
+                + "sleep 0.30\n"
                 + "for p in $(pidof fixdd_usbctl usbdeck_ctl usbdeck-dvd ghostport_ctl ghostport-engine 2>/dev/null); do\n"
                 + "  kill -9 \"$p\" 2>/dev/null || true\n"
                 + "done\n"

@@ -2,7 +2,7 @@
 
 # GhostPort
 
-**Turn a rooted Android phone into a Virtual Ventoy drive, zero-copy virtual USB disk, 1000 Hz Windows/Mac trackpad & F1–F12 keyboard — in a single ~1.5 MB APK.**
+**Turn a rooted Android phone into a Virtual Ventoy drive, zero-copy virtual USB disk, self-owned VPN-ready USB network adapter (NCM/RNDIS), and 1000 Hz Windows/Mac trackpad & F1–F12 keyboard — in a single ~1.7 MB APK.**
 
 <p>
   <strong>English</strong> ·
@@ -58,8 +58,9 @@
 - **Map Any Folder as a Virtual USB Drive** — Expose any Android folder on the fly as a read-write or read-only **exFAT** (>4 GB files) or **FAT32** USB drive recognized natively by Windows, macOS Finder, Linux, BIOS, and UEFI. Writes from PC sync straight back into the folder.
 - **Zero-Copy ISO & Disk Mounting** — Boot raw Windows, Linux, and WinPE ISOs directly as Virtual FAT32, DVD-ROM, or Raw Disk (up to 8 LUNs), or create blank formatted images directly on the phone.
 - **1000 Hz Windows & Mac Trackpad + Full Keyboard** — Emulates a native **Windows Precision Touchpad**, **Apple Magic Trackpad 2** (macOS multi-touch & momentum scroll), or universal BIOS mouse alongside a complete **F1–F12** keyboard with sticky modifiers.
-- **USB Mode & Power Control** — Switch instantly between Charging, MTP, PTP, RNDIS, and driverless macOS NCM networking, pause USB charging during long sessions, and use the Quick Settings tile.
-- **One ~1.5 MB Standalone APK** — No KernelSU or Magisk module, no flashing, no reboot. Built-in support for English, Simplified Chinese, Traditional Chinese, Japanese, and Korean.
+- **Self-Owned High-Performance USB Networking (NCM & RNDIS) with Auto-VPN Sharing** — Completely independent of Android `TetheringManager`, `IpServer`, `DhcpServer`, and broken Qualcomm `gsi.rndis`. Uses zero-copy kernel `ncm.gp0` (SuperSpeed, `qmult=10`, `WINNCM` driverless) as primary NCM data plane, and a pure-Go FunctionFS RNDIS 1.0 / NCM 1.0 fallback accelerated by **`veth + AF_PACKET PACKET_MMAP`** shared rings and **16-deep Linux AIO** concurrent USB queues. Includes an isolated Go DHCPv4 server (`192.168.177.0/24`) and dynamic policy routing (`table 177` + TCPMSS clamping) that automatically routes PC/Mac traffic through the phone's active VPN (`tun*`/`wg*`/`tailscale*`) with seamless Wi-Fi/cellular fallback.
+- **USB Mode & Power Control** — Switch instantly between Charging, MTP, PTP, RNDIS, and driverless macOS/Windows NCM networking, pause USB charging during long sessions, and use the Quick Settings tile.
+- **One ~1.7 MB Standalone APK** — No KernelSU or Magisk module, no flashing, no reboot. Built-in support for English, Simplified Chinese, Traditional Chinese, Japanese, and Korean.
 
 ## Quick Start
 

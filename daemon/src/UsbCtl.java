@@ -81,7 +81,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.2.1";
+    public static final String VERSION = "1.3.0";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
     private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
@@ -103,6 +103,9 @@ public final class UsbCtl {
     private static final String STORAGE_LOG_PATH = RUNTIME_DIR + "/engine.log";
     private static final String HID_READY_PATH = RUNTIME_DIR + "/.hid_ready";
     private static final String HID_LOG_PATH = RUNTIME_DIR + "/hid-engine.log";
+    private static final String NET_READY_PATH = RUNTIME_DIR + "/.net_ready";
+    private static final String NET_LOG_PATH = RUNTIME_DIR + "/net-engine.log";
+    private static final String NET_STATUS_PATH = RUNTIME_DIR + "/.net_status.json";
     private static final String APP_PKG = "io.ghostport.app";
     private static final String APP_DATA_DIR = "/data/user/0/" + APP_PKG;
     private static final String APP_TOKEN_PATH = APP_DATA_DIR + "/files/.rpc_token";
@@ -123,6 +126,12 @@ public final class UsbCtl {
     private static final String FFS_STORAGE_MNT_DIR = "/dev/usb-ffs/ghostport";
     private static final String FFS_HID_FUNC_DIR = GADGET_DIR + "/functions/ffs.gphid";
     private static final String FFS_HID_MNT_DIR = "/dev/usb-ffs/gphid";
+    private static final String FFS_NET_FUNC_DIR = GADGET_DIR + "/functions/ffs.gpnet";
+    private static final String FFS_NET_MNT_DIR = "/dev/usb-ffs/gpnet";
+    private static final String GP_NCM_FUNC_DIR = GADGET_DIR + "/functions/ncm.gp0";
+    private static final String GP_RNDIS_FUNC_DIR = GADGET_DIR + "/functions/rndis.gp0";
+    private static final String GP_NET_GATEWAY = "192.168.177.1";
+    private static final String GP_NET_CLIENT = "192.168.177.2";
     private static final String LUN0_DIR = MSC_FUNC_DIR + "/lun.0";
     private static final String NCM_FUNC_DIR = GADGET_DIR + "/functions/ncm.gs6";
     private static final String RNDIS_FUNC_DIR = GADGET_DIR + "/functions/gsi.rndis";
@@ -203,10 +212,16 @@ public final class UsbCtl {
     private volatile String mActiveEngine = "none";    // "none", "ghostport_go", "kernel_msc"
     private Process mFfsStorageProc = null;
     private Process mFfsHidProc = null;
+    private Process mFfsNetProc = null;
     private volatile boolean mHidActive = false;
     private volatile String mHidMode = "none";         // "none", "mouse", "ptp", "apple"
     private volatile boolean mHidComposite = false;
-    private volatile String mNetMode = "none";         // "none", "ncm", "rndis" (composite state)
+    private volatile String mNetMode = "none";         // "none", "ncm", "rndis"
+    private static volatile String sActiveNetMode = "none";
+    private volatile String mNetBackend = "none";      // "none", "kernel_ncm", "kernel_rndis", "ffs_rndis", "ffs_ncm"
+    private volatile String mNetFuncDir = "";
+    private volatile String mNetIface = "";
+    private volatile boolean mNetFollowVpn = true;
     private volatile String mDesiredNetOnReplug = "none"; // user-selected net mode for unplug/replug auto-recovery
     private volatile boolean mNetReplugPending = false;
     private volatile long mLastNetRecoveryAt = 0L;
@@ -1499,7 +1514,7 @@ public final class UsbCtl {
                 mFfsStorageProc = null;
             }
             if (forceProcScan || !reapedOwned) {
-                List<Integer> pids = findEnginePids(false);
+                List<Integer> pids = findEnginePidsByRole("storage");
                 if (!pids.isEmpty()) {
                     for (int pid : pids) {
                         if (!sendPosixSignal(pid, "SIGTERM")) {
@@ -1511,7 +1526,7 @@ public final class UsbCtl {
                         sleepQuiet(20L);
                     }
                     if (anyPidAlive(pids)) {
-                        for (int pid : findEnginePids(false)) {
+                        for (int pid : findEnginePidsByRole("storage")) {
                             execQuiet("/system/bin/kill", "-9", String.valueOf(pid));
                         }
                     }
@@ -1619,7 +1634,7 @@ public final class UsbCtl {
                 mFfsHidProc = null;
             }
             if (forceProcScan || !reapedOwned) {
-                List<Integer> pids = findEnginePids(true);
+                List<Integer> pids = findEnginePidsByRole("hid");
                 if (!pids.isEmpty()) {
                     for (int pid : pids) {
                         if (!sendPosixSignal(pid, "SIGTERM")) {
@@ -1631,7 +1646,7 @@ public final class UsbCtl {
                         sleepQuiet(20L);
                     }
                     if (anyPidAlive(pids)) {
-                        for (int pid : findEnginePids(true)) {
+                        for (int pid : findEnginePidsByRole("hid")) {
                             execQuiet("/system/bin/kill", "-9", String.valueOf(pid));
                         }
                     }
@@ -1646,6 +1661,247 @@ public final class UsbCtl {
             }
         } catch (Throwable t) {
             log("stopFfsHidEngine note: " + t);
+        }
+    }
+
+    // ==================== Self-Owned High-Performance USB Network Engine (NCM + RNDIS) ====================
+
+    private String[] prepareKernelNcmBackend() {
+        try {
+            File gpNcm = new File(GP_NCM_FUNC_DIR);
+            String funcDir = null;
+            if (gpNcm.isDirectory() || gpNcm.mkdir()) {
+                funcDir = GP_NCM_FUNC_DIR;
+            } else {
+                ensureNcmFunctionReady();
+                if (new File(NCM_FUNC_DIR).isDirectory()) {
+                    funcDir = NCM_FUNC_DIR;
+                }
+            }
+            if (funcDir == null) return null;
+
+            String ifname = readTrim(funcDir + "/ifname");
+            if (ifname.contains("%")) {
+                if (Files.exists(Paths.get("/sys/class/net/ncm%d")) && !Files.exists(Paths.get("/sys/class/net/ncm0"))) {
+                    execQuiet("/system/bin/ip", "link", "set", "dev", "ncm%d", "down");
+                    execQuiet("/system/bin/ip", "link", "set", "dev", "ncm%d", "name", "ncm0");
+                }
+                ifname = Files.exists(Paths.get("/sys/class/net/ncm0")) ? "ncm0" : "ncm%d";
+            }
+            if (ifname.isEmpty() || ifname.contains("(") || ifname.contains(" ")) ifname = "usb0";
+            writeSilent(funcDir + "/os_desc/interface.ncm/compatible_id", "WINNCM");
+            writeSilent(funcDir + "/qmult", "10");
+            return new String[]{funcDir, ifname};
+        } catch (Throwable t) {
+            log("prepareKernelNcmBackend note: " + t);
+            return null;
+        }
+    }
+
+    private String[] prepareKernelRndisBackend() {
+        try {
+            // ONLY probe standard upstream Linux f_rndis (rndis.gp0) — NEVER touch Qualcomm IPA gsi.rndis!
+            File gpRndis = new File(GP_RNDIS_FUNC_DIR);
+            if (!gpRndis.isDirectory() && !gpRndis.mkdir()) {
+                return null;
+            }
+            String ifname = readTrim(GP_RNDIS_FUNC_DIR + "/ifname");
+            if (ifname.isEmpty() || ifname.contains("%") || ifname.contains("(") || ifname.contains(" ")) {
+                ifname = "usb0";
+            }
+            writeSilent(GP_RNDIS_FUNC_DIR + "/os_desc/interface.rndis/compatible_id", "RNDIS");
+            writeSilent(GP_RNDIS_FUNC_DIR + "/os_desc/interface.rndis/sub_compatible_id", "5162001");
+            writeSilent(GP_RNDIS_FUNC_DIR + "/qmult", "10");
+            return new String[]{GP_RNDIS_FUNC_DIR, ifname};
+        } catch (Throwable t) {
+            log("prepareKernelRndisBackend note: " + t);
+            return null;
+        }
+    }
+
+    private String startSelfNetEngine(String netMode) {
+        stopSelfNetEngine(false, false);
+        try {
+            if (!new File(ENGINE_BIN).canExecute()) {
+                throw new IOException("GhostPort 引擎二进制缺失或无执行权限: " + ENGINE_BIN);
+            }
+
+            String engineMode;
+            String funcDir;
+            String ifaceName;
+
+            if ("ncm".equals(netMode)) {
+                String[] kernelNcm = prepareKernelNcmBackend();
+                if (kernelNcm != null) {
+                    engineMode = "kernel";
+                    funcDir = kernelNcm[0];
+                    ifaceName = kernelNcm[1];
+                } else {
+                    engineMode = "ffs-ncm";
+                    funcDir = FFS_NET_FUNC_DIR;
+                    ifaceName = "gpnet0";
+                }
+            } else {
+                String[] kernelRndis = prepareKernelRndisBackend();
+                if (kernelRndis != null) {
+                    engineMode = "kernel";
+                    funcDir = kernelRndis[0];
+                    ifaceName = kernelRndis[1];
+                } else {
+                    engineMode = "ffs-rndis";
+                    funcDir = FFS_NET_FUNC_DIR;
+                    ifaceName = "gpnet0";
+                }
+            }
+
+            if (engineMode.startsWith("ffs-")) {
+                File fDir = new File(FFS_NET_FUNC_DIR);
+                if (!fDir.isDirectory() && !fDir.mkdirs()) {
+                    throw new IOException("Failed to mkdir " + FFS_NET_FUNC_DIR);
+                }
+                File mntDir = new File(FFS_NET_MNT_DIR);
+                if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
+                    throw new IOException("Failed to mkdir " + FFS_NET_MNT_DIR);
+                }
+                if (!isPathMounted(FFS_NET_MNT_DIR)) {
+                    CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", "gpnet", FFS_NET_MNT_DIR);
+                    if (mr.code != 0) {
+                        throw new IOException("mount functionfs gpnet failed: " + mr.out);
+                    }
+                }
+            }
+
+            deletePathSilent(NET_READY_PATH);
+            deletePathSilent(NET_STATUS_PATH);
+
+            List<String> cmd = new ArrayList<>();
+            cmd.add(ENGINE_BIN);
+            cmd.add("--net-mode");
+            cmd.add(engineMode);
+            cmd.add("--net-proto");
+            cmd.add(netMode);
+            cmd.add("--ffs");
+            cmd.add(FFS_NET_MNT_DIR);
+            if ("kernel".equals(engineMode)) {
+                cmd.add("--net-func-dir");
+                cmd.add(funcDir);
+            }
+            cmd.add("--net-iface");
+            cmd.add(ifaceName);
+            cmd.add("--net-gateway");
+            cmd.add(GP_NET_GATEWAY);
+            cmd.add("--net-client");
+            cmd.add(GP_NET_CLIENT);
+            cmd.add("--net-follow-vpn=" + mNetFollowVpn);
+            cmd.add("--ready-file");
+            cmd.add(NET_READY_PATH);
+            cmd.add("--net-status-file");
+            cmd.add(NET_STATUS_PATH);
+
+            File logFile = new File(NET_LOG_PATH);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.environment().put("GODEBUG", "asyncpreemptoff=1");
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(logFile);
+            mFfsNetProc = pb.start();
+
+            long deadline = SystemClock.elapsedRealtime() + 4500L;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (new File(NET_READY_PATH).exists()) {
+                    mNetBackend = engineMode.startsWith("ffs-") ? engineMode.replace('-', '_') : ("kernel_" + netMode);
+                    mNetFuncDir = funcDir;
+                    sActiveNetMode = netMode;
+                    Map<String, Object> st = readNetStatusFile();
+                    String liveIf = JsonUtil.str(st, "iface", "");
+                    mNetIface = liveIf.isEmpty() ? ifaceName : liveIf;
+                    log("ghostport-engine NET ready (proto=" + netMode + ", backend=" + mNetBackend
+                            + ", func=" + funcDir + ", iface=" + mNetIface
+                            + ", gw=" + GP_NET_GATEWAY + ", vpn=" + JsonUtil.bool(st, "via_vpn", false)
+                            + ", upstream=" + JsonUtil.str(st, "upstream", "") + ")");
+                    return funcDir;
+                }
+                if (!mFfsNetProc.isAlive()) {
+                    String errOut = readTrim(NET_LOG_PATH);
+                    throw new IOException(extractConciseEngineError(errOut));
+                }
+                sleepQuiet(15L);
+            }
+            String errOut = readTrim(NET_LOG_PATH);
+            stopSelfNetEngine(false, false);
+            throw new IOException("GhostPort 网络引擎启动超时: " + extractConciseEngineError(errOut));
+        } catch (IOException e) {
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
+    private void stopSelfNetEngine(boolean unmountFs, boolean forceProcScan) {
+        try {
+            if (!forceProcScan && mFfsNetProc == null && "none".equals(mNetBackend) && !isFfsNetLinked()) {
+                if (unmountFs && new File(FFS_NET_MNT_DIR, "ep0").exists()) {
+                    execQuiet("/system/bin/umount", FFS_NET_MNT_DIR);
+                    if (new File(FFS_NET_MNT_DIR, "ep0").exists()) {
+                        execQuiet("/system/bin/umount", "-l", FFS_NET_MNT_DIR);
+                    }
+                }
+                return;
+            }
+            boolean reapedOwned = false;
+            if (mFfsNetProc != null) {
+                mFfsNetProc.destroy();
+                try {
+                    if (!mFfsNetProc.waitFor(1200L, TimeUnit.MILLISECONDS)) {
+                        mFfsNetProc.destroyForcibly();
+                        mFfsNetProc.waitFor(300L, TimeUnit.MILLISECONDS);
+                    }
+                    reapedOwned = !mFfsNetProc.isAlive();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                mFfsNetProc = null;
+            }
+            if (forceProcScan || !reapedOwned) {
+                List<Integer> pids = findEnginePidsByRole("net");
+                if (!pids.isEmpty()) {
+                    for (int pid : pids) {
+                        if (!sendPosixSignal(pid, "SIGTERM")) {
+                            execQuiet("/system/bin/kill", "-TERM", String.valueOf(pid));
+                        }
+                    }
+                    long dl = SystemClock.elapsedRealtime() + 400L;
+                    while (SystemClock.elapsedRealtime() < dl && anyPidAlive(pids)) {
+                        sleepQuiet(20L);
+                    }
+                    if (anyPidAlive(pids)) {
+                        for (int pid : findEnginePidsByRole("net")) {
+                            execQuiet("/system/bin/kill", "-9", String.valueOf(pid));
+                        }
+                    }
+                }
+            }
+            deletePathSilent(NET_READY_PATH);
+            deletePathSilent(NET_STATUS_PATH);
+            mNetBackend = "none";
+            mNetFuncDir = "";
+            mNetIface = "";
+            sActiveNetMode = "none";
+            if (unmountFs && new File(FFS_NET_MNT_DIR, "ep0").exists()) {
+                execQuiet("/system/bin/umount", FFS_NET_MNT_DIR);
+                if (new File(FFS_NET_MNT_DIR, "ep0").exists()) {
+                    execQuiet("/system/bin/umount", "-l", FFS_NET_MNT_DIR);
+                }
+            }
+        } catch (Throwable t) {
+            log("stopSelfNetEngine note: " + t);
+        }
+    }
+
+    private Map<String, Object> readNetStatusFile() {
+        String raw = readTrim(NET_STATUS_PATH);
+        if (raw.isEmpty()) return Collections.emptyMap();
+        try {
+            return JsonUtil.parseObject(raw);
+        } catch (Throwable ignored) {
+            return Collections.emptyMap();
         }
     }
 
@@ -1714,6 +1970,9 @@ public final class UsbCtl {
                 long adbEp1InoBefore = adbWasBound ? getFileInode("/dev/usb-ffs/adb/ep1") : -1L;
                 stopFfsStorageEngine(false);
                 stopFfsHidEngine(false);
+                if (!composite) {
+                    stopSelfNetEngine(false, false);
+                }
                 unbindUdcAndSettle();
 
                 if (!composite) {
@@ -1966,21 +2225,19 @@ public final class UsbCtl {
         synchronized (mUsbLock) {
             String wantNet = mDesiredNetOnReplug;
             if (mTransitioning || "none".equals(wantNet) || !mUsbConnected || !mUsbConfigured) return;
+            if (mFfsNetProc != null && mFfsNetProc.isAlive() && wantNet.equals(mNetMode)) {
+                return;
+            }
             long now = SystemClock.elapsedRealtime();
             if (now - mLastNetRecoveryAt < 4000L) return;
-            if (isTetherFullyHealthyLocked(wantNet)) return;
             mLastNetRecoveryAt = now;
-            log("USB replug detected with active net=" + wantNet + " missing IPv4/DHCP; auto-recovering tethering");
+            log("USB replug detected with desired net=" + wantNet + " engine inactive; restarting self-owned net engine");
             try {
-                if (mVirtualDriveActive || mHidActive || mCompositeCustomActive || mMtpEnabled) {
-                    applyCompositeGadgetLockedInternal(
-                            mVirtualDriveActive ? new ArrayList<>(mActiveLuns) : Collections.emptyList(),
-                            mManagedByRpc, mRequestedEngine, mUsbSpeed,
-                            mHidActive ? mHidMode : "none", wantNet,
-                            mAdbEnabled || isAdbLinkedInConfig(), mMtpEnabled, true);
-                } else {
-                    switchAndroidModeDirect(wantNet);
-                }
+                applyCompositeGadgetLockedInternal(
+                        mVirtualDriveActive ? new ArrayList<>(mActiveLuns) : Collections.emptyList(),
+                        mManagedByRpc, mRequestedEngine, mUsbSpeed,
+                        mHidActive ? mHidMode : "none", wantNet,
+                        mAdbEnabled || isAdbLinkedInConfig(), mMtpEnabled, false);
             } catch (Throwable t) {
                 log("recoverTetheringAfterReplug error: " + t);
             }
@@ -2047,24 +2304,18 @@ public final class UsbCtl {
                 return;
             }
 
-            // Native Android fast-paths (ZERO HAL SIGSTOP, ZERO 3.0s UsbDeviceManager timeout!):
-            // Stock Android HAL + TetheringManager natively supports charging+adb, mtp(+adb), ncm(+adb), rndis(+adb)!
-            if (!hasStorage && !hasHid) {
-                if (mtpOn && !hasNet && (adbOn || !isAdbReady())) {
+            // Native Android fast-paths ONLY for non-network modes (charging+adb, mtp+adb).
+            // RNDIS and NCM ALWAYS run through our self-owned engine (kernel ncm.gp0/rndis.gp0 or ffs.gpnet)
+            // so we NEVER depend on Android TetheringManager, IpServer, DhcpServer, or Qualcomm gsi.rndis!
+            if (!hasStorage && !hasHid && !hasNet) {
+                if (mtpOn && (adbOn || !isAdbReady())) {
                     if (adbOn && !isAdbReady()) ensureAdbReadyLocked();
                     mDesiredNetOnReplug = "none";
                     mNetReplugPending = false;
                     switchAndroidModeDirect("mtp");
                     return;
                 }
-                if (hasNet && !mtpOn && (adbOn || !isAdbReady())) {
-                    if (adbOn && !isAdbReady()) ensureAdbReadyLocked();
-                    mDesiredNetOnReplug = netMode;
-                    mNetReplugPending = false;
-                    switchAndroidModeDirect(netMode);
-                    return;
-                }
-                if (!hasNet && !mtpOn && adbOn) {
+                if (!mtpOn && adbOn) {
                     if (!isAdbReady()) ensureAdbReadyLocked();
                     mDesiredNetOnReplug = "none";
                     mNetReplugPending = false;
@@ -2086,34 +2337,22 @@ public final class UsbCtl {
                     saveOriginalSerialIfNeeded();
                 }
 
-                // 1. Determine whether we need any Android framework transitions (tethering, MTP, ADB)
-                //    All framework calls MUST execute while vendor.usbgadget-hal is UNFROZEN and custom FFS links are detached!
-                boolean wantNcm = "ncm".equals(netMode);
-                String targetIf = wantNcm ? "ncm0" : "rndis0";
-                String otherIf = wantNcm ? "rndis0" : "ncm0";
+                // 1. Only touch Android framework if we need to prep MTP/ADB or cleanly turn off
+                //    any previously active stock Android tethering (so gsi.rndis/IpServer won't clash).
                 long curUsbFuncs = getCurrentFunctionsSafe();
-                boolean otherNetActive = hasNet && (isNetworkIfaceUp(otherIf)
-                        || ((curUsbFuncs & (wantNcm ? FUNC_RNDIS : FUNC_NCM)) != 0)
-                        || (wantNcm ? isRndisLinkedInConfig() : isNcmLinkedInConfig()));
-                boolean cableConnected = isPhysicalDeviceCableConnected();
-                boolean targetNetReady = hasNet && (cableConnected
-                        ? isTetherFullyHealthyLocked(netMode)
-                        : isTetherGadgetBoundLocked(wantNcm ? FUNC_NCM : FUNC_RNDIS));
-                boolean needStartNet = hasNet && (!targetNetReady || otherNetActive);
-                boolean needStopNet = !hasNet && (!"none".equals(mNetMode)
-                        || isNetworkIfaceUp("ncm0") || isNetworkIfaceUp("rndis0")
-                        || (curUsbFuncs & (FUNC_NCM | FUNC_RNDIS)) != 0
-                        || isNcmLinkedInConfig() || isRndisLinkedInConfig());
+                boolean selfNetRunning = mFfsNetProc != null && mFfsNetProc.isAlive();
+                boolean needStopLegacyTether = !selfNetRunning
+                        && ((curUsbFuncs & (FUNC_NCM | FUNC_RNDIS)) != 0 || isStockSystemTetherLinked());
                 boolean needMtpPrep = mtpOn && !new File("/dev/usb-ffs/mtp/ep1").exists();
                 boolean needAdbStart = adbOn && !isAdbReady();
                 boolean needAdbRestore = !adbOn && mStartedAdbdByUs;
 
-                if (needStartNet || needStopNet || needMtpPrep || needAdbStart || needAdbRestore) {
-                    // Detach GhostPort custom FFS/MSC/HID links before resuming HAL so HAL never deadlocks on ffs.ghostport
+                if (needStopLegacyTether || needMtpPrep || needAdbStart || needAdbRestore) {
                     mHid.closeAllStreams();
                     stopFfsStorageEngine(false);
                     stopFfsHidEngine(false);
-                    if (isStorageFunctionLinked() || isHidLinked()) {
+                    stopSelfNetEngine(false, false);
+                    if (isStorageFunctionLinked() || isHidLinked() || isFfsNetLinked()) {
                         unbindUdcAndSettle();
                         clearConfigFunctionLinks();
                         deletePathSilent(OS_DESC_LINK);
@@ -2124,7 +2363,7 @@ public final class UsbCtl {
                     if (needAdbRestore) {
                         restoreAdbSettingIfStartedByUs();
                     }
-                    if (needStopNet) {
+                    if (needStopLegacyTether) {
                         stopAllUsbTetheringLocked(true);
                     }
                     if (needMtpPrep) {
@@ -2133,19 +2372,9 @@ public final class UsbCtl {
                     if (needAdbStart) {
                         ensureAdbReadyLocked();
                     }
-                    if (needStartNet) {
-                        if (wantNcm) ensureNcmFunctionReady();
-                        startUsbTetheringClean(wantNcm ? TETHERING_NCM : TETHERING_USB, wantNcm ? FUNC_NCM : FUNC_RNDIS);
-                        log("Prepared USB network " + netMode + " (up=" + isNetworkIfaceUp(targetIf)
-                                + ", ip=" + getIfaceIpv4(targetIf) + ", dhcp67=" + hasUdpPort67ForIface(targetIf) + ")");
-                    }
-                } else if (hasNet && wantNcm) {
-                    ensureNcmFunctionReady();
                 }
 
-                // 2. Pre-start Go Storage & Precision HID engines BEFORE UDC=none whenever their FFS function
-                //    is not currently linked — keeps UDC disconnect window ~40ms (far below UsbDeviceManager's 1000ms
-                //    disconnect debounce so Tethering/IpServer/DhcpServer NEVER gets torn down!).
+                // 2. Pre-start Go Storage & Precision HID engines BEFORE UDC=none whenever unlinked
                 boolean preStartedStorage = false;
                 if (hasStorage && useGoEngine && !isFfsStorageLinked()) {
                     clearAllLuns();
@@ -2159,14 +2388,20 @@ public final class UsbCtl {
                     preStartedHid = true;
                 }
 
-                // 3. Stop any ALREADY-linked FunctionFS engines before UDC=none (prevents functionfs_unbind deadlock)
+                // Keep running self-owned kernel net engine alive across UDC rebind if same protocol;
+                // stop FunctionFS net engine before UDC=none to prevent kernel functionfs_unbind deadlock.
+                boolean reuseKernelNet = hasNet && mFfsNetProc != null && mFfsNetProc.isAlive()
+                        && netMode.equals(mNetMode)
+                        && mNetBackend.startsWith("kernel_")
+                        && !mNetFuncDir.isEmpty() && new File(mNetFuncDir).isDirectory();
+
+                // 3. Stop any ALREADY-linked FunctionFS engines before UDC=none
                 mHid.closeAllStreams();
                 if (!preStartedStorage) stopFfsStorageEngine(false);
                 if (!preStartedHid) stopFfsHidEngine(false);
+                if (!reuseKernelNet) stopSelfNetEngine(false, false);
 
                 // 4. Freeze vendor.usbgadget-hal and perform ultra-short atomic ConfigFS re-link.
-                //    Record /dev/usb-ffs/adb/ep1 inode before UDC=none if ffs.adb is currently bound so
-                //    we wait for adbd's async FUNCTIONFS_UNBIND -> ep0 reopen cycle before re-binding UDC.
                 boolean adbWasBound = !isUdcEmpty() && isAdbLinkedInConfig();
                 long adbEp1InoBefore = adbWasBound ? getFileInode("/dev/usb-ffs/adb/ep1") : -1L;
                 freezeGadgetHal();
@@ -2174,7 +2409,17 @@ public final class UsbCtl {
                 clearConfigFunctionLinks();
                 deletePathSilent(OS_DESC_LINK);
 
-                // 5. Configure remaining Storage & HID backends while unlinked
+                // 5. Configure Storage, HID & Self-Owned Net backends while unlinked
+                String netFuncTarget = null;
+                if (hasNet) {
+                    if (reuseKernelNet) {
+                        netFuncTarget = mNetFuncDir;
+                    } else {
+                        netFuncTarget = startSelfNetEngine(netMode);
+                    }
+                } else {
+                    stopSelfNetEngine(true, false);
+                }
                 String storageFuncTarget = null;
                 if (hasStorage) {
                     if (useGoEngine) {
@@ -2274,7 +2519,7 @@ public final class UsbCtl {
                     else if (comboMask == (0x01 | 0x40)) pidStr = "0xa4ae";
                     else pidStr = String.format(Locale.ROOT, "0xb0%02x", comboMask);
 
-                    boolean superSpeed = "ss".equals(normSpeed);
+                    boolean superSpeed = "ss".equals(normSpeed) || (!hasStorage && hasNet);
                     writeSilent(GADGET_DIR + "/max_speed", superSpeed ? "super-speed-plus" : "high-speed");
                     writeSilent(GADGET_DIR + "/bcdUSB", superSpeed ? "0x0210" : "0x0200");
                     writeSilent(GADGET_DIR + "/bcdDevice", "0x0120");
@@ -2312,11 +2557,8 @@ public final class UsbCtl {
                     if (hasStorage && storageFuncTarget != null) {
                         Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(storageFuncTarget));
                     }
-                    if ("ncm".equals(netMode)) {
-                        ensureNcmFunctionReady();
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(NCM_FUNC_DIR));
-                    } else if ("rndis".equals(netMode)) {
-                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(RNDIS_FUNC_DIR));
+                    if (hasNet && netFuncTarget != null) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(netFuncTarget));
                     }
                     if (mtpOn) {
                         Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(MTP_FUNC_DIR));
@@ -2338,39 +2580,18 @@ public final class UsbCtl {
                     }
                 }
 
-                // 7. Bind UDC with retry (handles adbd ep0 reopen window cleanly) & verify net IPv4/DHCP
+                // 7. Bind UDC with retry (handles adbd ep0 reopen window cleanly)
                 bindUdcWithRetry(ctrl, 600L);
                 if (hasHid) {
                     waitForHidNodes(hidMode);
                 }
-                if (hasNet) {
-                    if (Files.exists(Paths.get("/sys/class/net", targetIf)) && !isNetworkIfaceUp(targetIf)) {
-                        execQuiet("/system/bin/ip", "link", "set", targetIf, "up");
-                    }
-                    if (isPhysicalDeviceCableConnected()) {
-                        // UsbDeviceManager's UPDATE_DELAY for USB_STATE=CONFIGURED -> Tethering IpServer
-                        // is ~1000ms after UDC bind; wait up to 2400ms (exits immediately once IPv4 + :67 appear).
-                        boolean healthy = waitForTetherIpReady(netMode, wantNcm ? FUNC_NCM : FUNC_RNDIS, 2400L);
-                        if (isUdcEmpty()) {
-                            log("Post-bind composite UDC cleared transiently (late ffs reopen); re-binding UDC");
-                            bindUdcWithRetry(ctrl, 600L);
-                            healthy = waitForTetherIpReady(netMode, wantNcm ? FUNC_NCM : FUNC_RNDIS, 2400L);
-                        }
-                        if (!healthy && allowTetherRecovery && "CONFIGURED".equalsIgnoreCase(readTrim("/sys/class/android_usb/android0/state"))) {
-                            log("Post-bind composite " + netMode + " missing IPv4/DHCP after 2.4s (ip='" + getIfaceIpv4(targetIf)
-                                    + "', dhcp67=" + hasUdpPort67ForIface(targetIf) + "); running one clean tethering recovery pass");
-                            mTransitioning = false;
-                            applyCompositeGadgetLockedInternal(specs, managedByRpc, requestedEngine, normSpeed,
-                                    hidMode, netMode, adbOn, mtpOn, false);
-                            return;
-                        }
-                    }
-                } else if (adbOn && isUdcEmpty()) {
-                    log("Post-bind composite UDC cleared transiently (late ffs.adb reopen); re-binding UDC");
+                if ((hasNet || adbOn) && isUdcEmpty()) {
+                    log("Post-bind composite UDC cleared transiently (late ffs reopen); re-binding UDC");
                     bindUdcWithRetry(ctrl, 600L);
                 }
 
                 boolean multiLayer = (hasStorage ? 1 : 0) + (hasNet ? 1 : 0) + (adbOn ? 1 : 0) + (mtpOn ? 1 : 0) + (hasHid ? 1 : 0) > 1;
+                String effectiveSpeed = (!pureApple && ("ss".equals(normSpeed) || (!hasStorage && hasNet))) ? "ss" : normSpeed;
                 mActiveLuns = specs;
                 mVirtualDriveActive = hasStorage;
                 mManagedByRpc = hasStorage && managedByRpc;
@@ -2382,6 +2603,7 @@ public final class UsbCtl {
                 mHidMode = hidMode;
                 mHidComposite = hasHid && multiLayer;
                 mNetMode = netMode;
+                sActiveNetMode = netMode;
                 mDesiredNetOnReplug = netMode;
                 mNetReplugPending = false;
                 mAdbEnabled = adbOn;
@@ -2390,13 +2612,25 @@ public final class UsbCtl {
 
                 log("Composite gadget active on UDC=" + readTrim(GADGET_DIR + "/UDC")
                         + " [storage=" + specs.size() + ", net=" + netMode
-                        + (hasNet ? (" ip=" + getIfaceIpv4(targetIf) + " dhcp67=" + hasUdpPort67ForIface(targetIf)) : "")
-                        + ", adb=" + adbOn + ", mtp=" + mtpOn + ", hid=" + hidMode + ", speed=" + normSpeed
+                        + (hasNet ? (" backend=" + mNetBackend + " iface=" + mNetIface + " gw=" + GP_NET_GATEWAY) : "")
+                        + ", adb=" + adbOn + ", mtp=" + mtpOn + ", hid=" + hidMode + ", speed=" + effectiveSpeed
                         + ", links=" + listConfigFunctionTargets() + "]");
             } catch (Throwable t) {
                 log("applyCompositeGadgetLocked error: " + t);
                 stopFfsStorageEngine(true);
                 stopFfsHidEngine(true);
+                stopSelfNetEngine(true, true);
+                // CRITICAL: NEVER leave UDC empty with HAL frozen after an error — immediately recover ADB/MTP!
+                try {
+                    clearConfigFunctionLinks();
+                    deletePathSilent(OS_DESC_LINK);
+                    restoreStockDescriptorsOnly();
+                    resumeGadgetHal();
+                    waitHalResumed(150L);
+                    callHalSetFunctions(isAdbReady() ? (FUNC_MTP | FUNC_ADB) : FUNC_MTP);
+                } catch (Throwable recoverErr) {
+                    log("applyCompositeGadgetLocked rollback note: " + recoverErr);
+                }
                 throw new RuntimeException(t.getMessage() != null ? t.getMessage() : "Composite mode failed: " + t, t);
             } finally {
                 mTransitioning = false;
@@ -2440,6 +2674,7 @@ public final class UsbCtl {
                 // Stop FunctionFS engines BEFORE UDC=none so kernel functionfs_unbind() never blocks
                 stopFfsStorageEngine(false);
                 stopFfsHidEngine(false);
+                stopSelfNetEngine(false, false);
                 unbindUdcAndSettle();
 
                 clearConfigFunctionLinks();
@@ -2447,6 +2682,7 @@ public final class UsbCtl {
 
                 stopFfsStorageEngine(true);
                 stopFfsHidEngine(true);
+                stopSelfNetEngine(true, true);
                 clearAllLuns();
                 for (int i = MAX_LUNS - 1; i >= 1; i--) {
                     deleteDirSilent(new File(MSC_FUNC_DIR, "lun." + i));
@@ -2684,8 +2920,15 @@ public final class UsbCtl {
 
     private void switchAndroidModeDirect(String target) {
         synchronized (mUsbLock) {
+            if ("rndis".equals(target) || "ncm".equals(target)) {
+                // Standalone RNDIS / NCM now run 100% through our self-owned high-performance engine
+                // (kernel ncm.gp0 / rndis.gp0 zero-copy first, ffs.gpnet fallback, built-in DHCP & VPN NAT)
+                applyCompositeGadgetLocked(Collections.emptyList(), false, "auto", mUsbSpeed,
+                        "none", target, isAdbReady(), false);
+                return;
+            }
             if (mVirtualDriveActive || mHidActive || mCompositeCustomActive
-                    || !readKernelActiveLuns().isEmpty() || isStorageFunctionLinked() || isHidLinked()) {
+                    || !readKernelActiveLuns().isEmpty() || isStorageFunctionLinked() || isHidLinked() || isFfsNetLinked()) {
                 writeFileText(SAVED_MODE_PATH, target);
                 exitVirtualDrivesInternal();
                 return;
@@ -2845,11 +3088,9 @@ public final class UsbCtl {
     private void restoreAndroidUsbMode(String mode) {
         switch (mode) {
             case "rndis":
-                startUsbTetheringClean(TETHERING_USB, FUNC_RNDIS);
-                break;
             case "ncm":
-                ensureNcmFunctionReady();
-                startUsbTetheringClean(TETHERING_NCM, FUNC_NCM);
+                applyCompositeGadgetLocked(Collections.emptyList(), false, "auto", mUsbSpeed,
+                        "none", mode, isAdbReady(), false);
                 break;
             case "ptp":
                 applyAndroidFunctionsWithFallback(FUNC_PTP);
@@ -4405,6 +4646,10 @@ public final class UsbCtl {
      * hidMode=false -> ONLY storage processes (without "--hid-mode", plus legacy usbdeck-dvd)
      */
     private static List<Integer> findEnginePids(boolean hidMode) {
+        return findEnginePidsByRole(hidMode ? "hid" : "storage");
+    }
+
+    private static List<Integer> findEnginePidsByRole(String wantRole) {
         List<Integer> result = new ArrayList<>();
         File[] dirs = new File("/proc").listFiles();
         if (dirs == null) return result;
@@ -4418,14 +4663,13 @@ public final class UsbCtl {
                 while (end < raw.length && raw[end] != 0) end++;
                 String arg0 = new String(raw, 0, end, StandardCharsets.UTF_8);
                 boolean isGhostEngine = arg0.equals("ghostport-engine") || arg0.endsWith("/ghostport-engine");
-                boolean isLegacyStorage = !hidMode && (arg0.equals("usbdeck-dvd") || arg0.endsWith("/usbdeck-dvd"));
+                boolean isLegacyStorage = "storage".equals(wantRole) && (arg0.equals("usbdeck-dvd") || arg0.endsWith("/usbdeck-dvd"));
                 if (!isGhostEngine && !isLegacyStorage) continue;
                 if (isLegacyStorage) {
                     result.add(Integer.parseInt(name));
                     continue;
                 }
-                // Parse remaining NUL-separated arguments to distinguish HID vs Storage instance
-                boolean hasHidFlag = false;
+                String role = "storage";
                 int pos = end + 1;
                 while (pos < raw.length) {
                     int next = pos;
@@ -4433,13 +4677,17 @@ public final class UsbCtl {
                     if (next > pos) {
                         String arg = new String(raw, pos, next - pos, StandardCharsets.UTF_8);
                         if ("--hid-mode".equals(arg) || arg.startsWith("--hid-mode=") || FFS_HID_MNT_DIR.equals(arg)) {
-                            hasHidFlag = true;
+                            role = "hid";
+                            break;
+                        }
+                        if ("--net-mode".equals(arg) || arg.startsWith("--net-mode=") || FFS_NET_MNT_DIR.equals(arg)) {
+                            role = "net";
                             break;
                         }
                     }
                     pos = next + 1;
                 }
-                if (hasHidFlag == hidMode) {
+                if (wantRole.equals(role)) {
                     result.add(Integer.parseInt(name));
                 }
             } catch (Throwable ignored) {
@@ -4468,18 +4716,32 @@ public final class UsbCtl {
         return false;
     }
 
+    private static boolean isFfsNetLinked() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ffs.gpnet") || t.contains("ncm.gp0") || t.contains("rndis.gp0")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isStockSystemTetherLinked() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("gsi.rndis") || t.contains("ncm.gs6")) return true;
+        }
+        return false;
+    }
+
     private static boolean isNcmLinkedInConfig() {
         for (String t : listConfigFunctionTargets()) {
             if (t.contains("ncm")) return true;
         }
-        return false;
+        return isFfsNetLinked() && "ncm".equals(sActiveNetMode);
     }
 
     private static boolean isRndisLinkedInConfig() {
         for (String t : listConfigFunctionTargets()) {
             if (t.contains("rndis")) return true;
         }
-        return false;
+        return isFfsNetLinked() && "rndis".equals(sActiveNetMode);
     }
 
     private static boolean isMassStorageLinked() {
@@ -4788,14 +5050,30 @@ public final class UsbCtl {
         m.put("mtp_active", mtpLinked && (mMtpEnabled || ((funcs & FUNC_MTP) != 0)));
         m.put("composite_custom", mCompositeCustomActive);
         m.put("active_functions", activeFuncs);
-        m.put("rndis_exists", Files.exists(Paths.get("/sys/class/net/rndis0")));
-        m.put("rndis_up", isNetworkIfaceUp("rndis0"));
-        m.put("rndis_ip", getIfaceIpv4("rndis0"));
-        m.put("ncm_exists", Files.exists(Paths.get("/sys/class/net/ncm0")));
-        m.put("ncm_up", isNetworkIfaceUp("ncm0"));
-        m.put("ncm_ip", getIfaceIpv4("ncm0"));
-        boolean dhcp67 = "ncm".equals(effNetMode) ? hasUdpPort67ForIface("ncm0")
-                : ("rndis".equals(effNetMode) ? hasUdpPort67ForIface("rndis0") : false);
+        Map<String, Object> selfNet = readNetStatusFile();
+        boolean netEngineAlive = mFfsNetProc != null && mFfsNetProc.isAlive();
+        String selfNetIf = JsonUtil.str(selfNet, "iface", mNetIface);
+        String selfNetIp = !selfNetIf.isEmpty() ? getIfaceIpv4(selfNetIf) : JsonUtil.str(selfNet, "gateway_ip", "");
+        boolean selfNetUp = !selfNetIf.isEmpty() && isNetworkIfaceUp(selfNetIf);
+        boolean selfNetIsRndis = netEngineAlive && "rndis".equals(mNetMode);
+        boolean selfNetIsNcm = netEngineAlive && "ncm".equals(mNetMode);
+
+        m.put("net_engine_alive", netEngineAlive);
+        m.put("net_backend", netEngineAlive ? mNetBackend : "none");
+        m.put("net_iface", netEngineAlive ? selfNetIf : "");
+        m.put("net_upstream", netEngineAlive ? JsonUtil.str(selfNet, "upstream", "") : "");
+        m.put("net_via_vpn", netEngineAlive && JsonUtil.bool(selfNet, "via_vpn", false));
+        m.put("net_follow_vpn", mNetFollowVpn);
+
+        m.put("rndis_exists", selfNetIsRndis ? !selfNetIf.isEmpty() : Files.exists(Paths.get("/sys/class/net/rndis0")));
+        m.put("rndis_up", selfNetIsRndis ? selfNetUp : isNetworkIfaceUp("rndis0"));
+        m.put("rndis_ip", selfNetIsRndis ? selfNetIp : getIfaceIpv4("rndis0"));
+        m.put("ncm_exists", selfNetIsNcm ? !selfNetIf.isEmpty() : Files.exists(Paths.get("/sys/class/net/ncm0")));
+        m.put("ncm_up", selfNetIsNcm ? selfNetUp : isNetworkIfaceUp("ncm0"));
+        m.put("ncm_ip", selfNetIsNcm ? selfNetIp : getIfaceIpv4("ncm0"));
+        boolean dhcp67 = netEngineAlive ? JsonUtil.bool(selfNet, "dhcp_port67", false)
+                : ("ncm".equals(effNetMode) ? hasUdpPort67ForIface("ncm0")
+                : ("rndis".equals(effNetMode) ? hasUdpPort67ForIface("rndis0") : false));
         m.put("dhcp_port67", dhcp67);
         m.put("adb_ready", isAdbReady());
         m.put("adbd_state", SystemProperties.get("init.svc.adbd", ""));

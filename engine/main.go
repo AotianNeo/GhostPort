@@ -368,6 +368,16 @@ func main() {
 	ventoyDir := flag.String("ventoy-dir", "/data/adb/ghostport/ventoy", "Directory holding Ventoy boot.img, core.img, and ventoy.disk.img")
 	installVentoy := flag.String("install-ventoy", "", "Install official Ventoy payload into --ventoy-dir from 'auto' (GitHub) or local .tar.gz/.zip and exit")
 	hidMode := flag.String("hid-mode", "", "Precision HID mode: ptp (Windows Precision Touchpad) or apple (Apple Magic Trackpad 2)")
+	netMode := flag.String("net-mode", "", "Self-owned USB network mode: kernel (f_ncm/f_rndis), ffs-rndis, or ffs-ncm")
+	netProto := flag.String("net-proto", "", "Network protocol label (rndis or ncm)")
+	netFuncDir := flag.String("net-func-dir", "", "Optional ConfigFS function dir to dynamically resolve kernel ifname after UDC bind")
+	netIface := flag.String("net-iface", "usb0", "USB network interface name")
+	netGateway := flag.String("net-gateway", defaultNetGateway, "Phone-side static IPv4 gateway")
+	netClient := flag.String("net-client", defaultNetClient, "PC-side DHCP IPv4 address")
+	netPrefix := flag.Int("net-prefix", defaultNetPrefixLen, "IPv4 CIDR prefix length")
+	netDNS := flag.String("net-dns", defaultNetDNSServers, "Comma-separated DNS servers offered via DHCP")
+	netFollowVPN := flag.Bool("net-follow-vpn", true, "Route PC traffic automatically through active phone VPN (tun0/wg0/tailscale0)")
+	netStatusFile := flag.String("net-status-file", "", "Optional JSON file updated with live USB network/VPN status")
 	streamPort := flag.Int("stream-port", 22293, "Loopback TCP port for 36-byte binary HID frames")
 	tokenFile := flag.String("token-file", "", "Path to RPC authentication token file for HID stream server")
 	verbose := flag.Bool("v", false, "Verbose SCSI/EP0/HID logging")
@@ -405,8 +415,18 @@ func main() {
 		return
 	}
 
+	if *netMode != "" {
+		ncfg, err := parseNetConfig(*netMode, *netProto, *ffsDir, *netFuncDir, *netIface, *netGateway, *netClient,
+			*netPrefix, *netDNS, *netFollowVPN, *readyFile, *netStatusFile, *verbose)
+		if err != nil {
+			log.Fatalf("net config error: %v", err)
+		}
+		runNetMode(ncfg)
+		return
+	}
+
 	if len(lunsRaw) == 0 {
-		log.Fatalf("at least one --lun is required (or specify --hid-mode ptp|apple)")
+		log.Fatalf("at least one --lun is required (or specify --hid-mode / --net-mode)")
 	}
 
 	hardenProcess(storageWakeLockName)
