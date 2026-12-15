@@ -2,7 +2,7 @@
 
 # GhostPort
 
-**Turn a rooted Android phone into a Virtual Ventoy drive, zero-copy virtual USB disk, self-owned VPN-ready USB network adapter (NCM/RNDIS), and 1000 Hz Windows/Mac trackpad & F1–F12 keyboard — in a single ~1.7 MB APK.**
+**Turn a rooted Android phone into a USB 3.0 Virtual Ventoy drive, zero-copy virtual USB disk, self-owned VPN-ready USB network adapter (NCM/RNDIS), and 1000 Hz Windows/Mac trackpad & F1–F12 keyboard — in a single ~1.8 MB APK.**
 
 <p>
   <strong>English</strong> ·
@@ -53,14 +53,14 @@
 
 ## Features
 
-- **Virtual Ventoy (Read-Only or Writable)** — Point to your ISO folder once and pick which OS to boot right on the PC screen. Zero ISO copying, full UEFI and Legacy BIOS support, files over 4 GB, and optional **Read-Write** mode to drop ISOs or edit `ventoy.json` straight from PC/Mac.
-- **Multi-Mode USB Composite Matrix** — Stack multiple USB roles simultaneously over one cable, such as **Ventoy + NCM + ADB**, **exFAT RW + ADB + Trackpad**, or **RNDIS + MTP**. Toggle NCM, RNDIS, ADB, MTP, and Windows Precision Touchpad independently without ejecting your active virtual drive.
+- **USB 3.0 SuperSpeed Virtual Storage & Virtual Ventoy (Read-Only or Writable)** — Defaults to **USB 3.0 SuperSpeed (`super-speed-plus`, `bMaxBurst=15`)** with slab read-ahead prefetching and pinned bulk threads (~270–290 MB/s, matching kernel zero-copy speed) plus automatic USB 2.0 fallback in Pure BIOS mode. Point to your ISO folder once and pick which OS to boot right on the PC screen with full UEFI/Legacy BIOS support, >4 GB files, and optional **Read-Write** mode to drop ISOs or edit `ventoy.json` straight from PC/Mac.
+- **Multi-Mode USB Composite Matrix** — Stack multiple USB roles simultaneously over one cable, such as **Ventoy + NCM + ADB**, **Ventoy + RNDIS + ADB + Trackpad**, or **exFAT RW + ADB + Trackpad**. Toggle NCM, RNDIS, ADB, MTP, and Windows Precision Touchpad independently without ejecting your active virtual drive.
 - **Map Any Folder as a Virtual USB Drive** — Expose any Android folder on the fly as a read-write or read-only **exFAT** (>4 GB files) or **FAT32** USB drive recognized natively by Windows, macOS Finder, Linux, BIOS, and UEFI. Writes from PC sync straight back into the folder.
 - **Zero-Copy ISO & Disk Mounting** — Boot raw Windows, Linux, and WinPE ISOs directly as Virtual FAT32, DVD-ROM, or Raw Disk (up to 8 LUNs), or create blank formatted images directly on the phone.
-- **1000 Hz Windows & Mac Trackpad + Full Keyboard** — Emulates a native **Windows Precision Touchpad**, **Apple Magic Trackpad 2** (macOS multi-touch & momentum scroll), or universal BIOS mouse alongside a complete **F1–F12** keyboard with sticky modifiers.
+- **1000 Hz Windows & Mac Trackpad + Full Keyboard** — Emulates a native **Windows Precision Touchpad**, **Apple Magic Trackpad 2** (macOS multi-touch & momentum scroll), or universal BIOS mouse with full **tap-to-click** (1-finger left, 2-finger right, tap-and-drag), automatic **Xiaomi HyperOS / MIUI 3-finger screenshot guard**, and a complete **F1–F12** keyboard with sticky modifiers.
 - **Self-Owned High-Performance USB Networking (NCM & RNDIS) with Auto-VPN Sharing** — Completely independent of Android `TetheringManager`, `IpServer`, `DhcpServer`, and broken Qualcomm `gsi.rndis`. Uses zero-copy kernel `ncm.gp0` (SuperSpeed, `qmult=10`, `WINNCM` driverless) as primary NCM data plane, and a pure-Go FunctionFS RNDIS 1.0 / NCM 1.0 fallback accelerated by **`veth + AF_PACKET PACKET_MMAP`** shared rings and **16-deep Linux AIO** concurrent USB queues. Includes an isolated Go DHCPv4 server (`192.168.177.0/24`) and dynamic policy routing (`table 177` + TCPMSS clamping) that automatically routes PC/Mac traffic through the phone's active VPN (`tun*`/`wg*`/`tailscale*`) with seamless Wi-Fi/cellular fallback.
-- **USB Mode & Power Control** — Switch instantly between Charging, MTP, PTP, RNDIS, and driverless macOS/Windows NCM networking, pause USB charging during long sessions, and use the Quick Settings tile.
-- **One ~1.7 MB Standalone APK** — No KernelSU or Magisk module, no flashing, no reboot. Built-in support for English, Simplified Chinese, Traditional Chinese, Japanese, and Korean.
+- **USB-C Role Control, iPadOS Stability & Power Management** — Prevents USB-C DRP host-flips with automatic Device-role recovery and manual **Data Role (Auto / Device / Host)** & **Power Role (Sink / Source)** controls, switches instantly between Charging, MTP, PTP, RNDIS, and NCM, pauses USB charging during long sessions, and includes a Quick Settings tile.
+- **One ~1.8 MB Standalone APK** — No KernelSU or Magisk module, no flashing, no reboot. Built-in support for English, Simplified Chinese, Traditional Chinese, Japanese, and Korean.
 
 ## Quick Start
 

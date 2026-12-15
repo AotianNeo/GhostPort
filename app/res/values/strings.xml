@@ -123,9 +123,9 @@
     <string name="input_mode_ptp">Win Precision</string>
     <string name="input_mode_apple">Apple Trackpad</string>
     <string name="input_mode_mouse">Universal Mouse</string>
-    <string name="input_hint_ptp">1000 Hz Windows Precision · 1F move · 2F scroll &amp; right-click · 3F/4F gestures</string>
-    <string name="input_hint_apple">1000 Hz Apple Magic Trackpad · Native macOS gestures &amp; momentum scroll</string>
-    <string name="input_hint_mouse">Universal HID Mouse · 1F move · tap click · 2F tap right-click · 2F scroll</string>
+    <string name="input_hint_ptp">1000 Hz Windows Precision · Tap click · 2F tap right-click · Double-tap drag · 3F/4F gestures</string>
+    <string name="input_hint_apple">1000 Hz Apple Trackpad · Tap click · 2F tap right-click · Double-tap drag · Native gestures</string>
+    <string name="input_hint_mouse">Universal HID Mouse · Tap click · 2F right-click · 3F middle-click · Double-tap drag · 2F scroll</string>
     <string name="input_hint_disabled">Enable Virtual Input above to turn this surface into a 1000 Hz USB trackpad</string>
     <string name="input_dragging_hint">Dragging · lift finger to release</string>
     <string name="input_btn_left">Left</string>
@@ -210,4 +210,17 @@
     <string name="sys_mode_adb">ADB Debug</string>
     <string name="sys_combo_desc">Toggle NCM, RNDIS, ADB, or MTP alongside Ventoy / Virtual Drives (tap Charging Only to reset)</string>
     <string name="status_adb">ADB Debug</string>
+    <string name="sys_role_title">USB-C Role (Host / Guest)</string>
+    <string name="sys_role_desc">Auto protects active drives &amp; NCM from iPad Host-flips; Host safely unmounts peripherals before switching</string>
+    <string name="sys_role_auto">Auto</string>
+    <string name="sys_role_guest">Guest (Device)</string>
+    <string name="sys_role_host">Host (OTG)</string>
+    <string name="sys_power_sink">Sink (Charge)</string>
+    <string name="sys_power_source">Source (Supply)</string>
+    <string name="sys_role_live_guest">Guest</string>
+    <string name="sys_role_live_host">Host</string>
+    <string name="sys_role_live_unknown">Unplugged</string>
+    <string name="sys_power_live_sink">Sink</string>
+    <string name="sys_power_live_source">Source</string>
+    <string name="toast_switching_role">Switching USB-C role…</string>
 </resources>

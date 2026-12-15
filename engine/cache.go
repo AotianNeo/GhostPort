@@ -27,8 +27,8 @@ type BlockBackend interface {
 // ==================== 8 MiB Sequential Read-Ahead Slab Cache ====================
 
 const (
-	cacheSlabBytes = 512 * 1024 // 512 KiB per slab
-	cacheSlabCount = 16         // 16 * 512 KiB = 8 MiB total RAM
+	cacheSlabBytes = 1024 * 1024 // 1 MiB per slab (aligned to USB 3.0 bulk chunks)
+	cacheSlabCount = 8           // 8 * 1 MiB = 8 MiB total RAM
 )
 
 type cacheSlab struct {
@@ -56,6 +56,7 @@ type CachedFileBackend struct {
 	loadBuf   []byte
 	slabs     []cacheSlab
 	clock     uint64
+	writeGen  uint64
 	prefetchC chan int64
 	closed    bool
 	wg        sync.WaitGroup
@@ -97,7 +98,7 @@ func NewCachedFileBackend(path string, blockSize uint32, ro, optical bool, modeN
 		modeName:  modeName,
 		loadBuf:   make([]byte, cacheSlabBytes),
 		slabs:     slabs,
-		prefetchC: make(chan int64, 4),
+		prefetchC: make(chan int64, 8),
 	}
 	b.wg.Add(1)
 	go b.prefetchLoop()
@@ -114,8 +115,8 @@ func (b *CachedFileBackend) ModeName() string  { return b.modeName }
 func (b *CachedFileBackend) prefetchLoop() {
 	defer b.wg.Done()
 	for idx := range b.prefetchC {
-		// Prefetch idx and idx+1 (1 MiB ahead) if within file bounds
-		for delta := int64(0); delta < 2; delta++ {
+		// Prefetch idx..idx+2 (3 MiB ahead) to keep USB 3.0 bulk reads 100% RAM-resident
+		for delta := int64(0); delta < 3; delta++ {
 			target := idx + delta
 			off := target * cacheSlabBytes
 			if off >= b.fileSize {
@@ -192,6 +193,7 @@ func (b *CachedFileBackend) loadSlab(slabIdx int64) (int, error) {
 		b.mu.Unlock()
 		return slot, nil
 	}
+	genBefore := b.writeGen
 	b.mu.Unlock()
 
 	tmp := b.loadBuf[:want]
@@ -205,16 +207,20 @@ func (b *CachedFileBackend) loadSlab(slabIdx int64) (int, error) {
 	if b.closed {
 		return -1, os.ErrClosed
 	}
+	if b.writeGen != genBefore {
+		return -1, nil
+	}
 	if slot := b.findSlabLocked(slabIdx); slot >= 0 {
 		b.clock++
 		b.slabs[slot].lastUse = b.clock
 		return slot, nil
 	}
 	slot := b.pickVictimLocked()
-	copy(b.slabs[slot].data[:n], tmp[:n])
 	if n < cacheSlabBytes {
-		clear(b.slabs[slot].data[n:])
+		clear(b.loadBuf[n:])
 	}
+	// Zero-copy swap between loadBuf and victim slab buffer
+	b.slabs[slot].data, b.loadBuf = b.loadBuf, b.slabs[slot].data
 	b.clock++
 	b.slabs[slot].slabIdx = slabIdx
 	b.slabs[slot].valid = n
@@ -329,6 +335,7 @@ func (b *CachedFileBackend) WriteAt(buf []byte, off int64) (int, error) {
 	firstSlab := off / cacheSlabBytes
 	lastSlab := (off + int64(len(buf)) - 1) / cacheSlabBytes
 	b.mu.Lock()
+	b.writeGen++
 	for s := firstSlab; s <= lastSlab; s++ {
 		if slot := b.findSlabLocked(s); slot >= 0 {
 			b.slabs[slot].slabIdx = -1

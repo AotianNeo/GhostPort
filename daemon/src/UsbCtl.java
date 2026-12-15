@@ -63,6 +63,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -81,7 +82,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.3.0";
+    public static final String VERSION = "1.3.1";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
     private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
@@ -106,6 +107,16 @@ public final class UsbCtl {
     private static final String NET_READY_PATH = RUNTIME_DIR + "/.net_ready";
     private static final String NET_LOG_PATH = RUNTIME_DIR + "/net-engine.log";
     private static final String NET_STATUS_PATH = RUNTIME_DIR + "/.net_status.json";
+    private static final String GESTURE_GUARD_BACKUP_PATH = RUNTIME_DIR + "/.gesture_guard_backup.json";
+    private static final long GESTURE_GUARD_LEASE_MS = 10_000L;
+    private static final String[] LEGACY_MIUI_THREE_FINGER_KEYS = new String[]{
+            "three_gesture_down",
+            "three_gesture_long_press",
+            "three_gesture_horizontal_ltr",
+            "three_gesture_horizontal_rtl",
+            "three_gesture_up",
+            "three_gesture_screenshot"
+    };
     private static final String APP_PKG = "io.ghostport.app";
     private static final String APP_DATA_DIR = "/data/user/0/" + APP_PKG;
     private static final String APP_TOKEN_PATH = APP_DATA_DIR + "/files/.rpc_token";
@@ -207,7 +218,7 @@ public final class UsbCtl {
     private volatile boolean mVirtualDriveActive = false;
     private volatile boolean mManagedByRpc = false;
     private volatile String mMountStrategy = "pure";
-    private volatile String mUsbSpeed = "hs";          // "hs" (USB 2.0 default) or "ss" (USB 3.0)
+    private volatile String mUsbSpeed = "ss";          // "ss" (USB 3.0 default) or "hs" (USB 2.0 / pure_bios)
     private volatile String mRequestedEngine = "auto"; // "auto", "ghostport_go", "kernel"
     private volatile String mActiveEngine = "none";    // "none", "ghostport_go", "kernel_msc"
     private Process mFfsStorageProc = null;
@@ -243,10 +254,31 @@ public final class UsbCtl {
     private int mPhysDisconnectTicks = 0;
     private int mWatchdogCounter = 0;
 
+    // Type-C DRP Host-flip guard & manual role control ("auto" | "device" | "host")
+    private volatile String mManualTypeCRole = "auto";
+    private volatile String mSavedTypeCPreferredRole = null;
+    private volatile boolean mTypeCPortTypeLockedSink = false;
+    private int mHostFlipTicks = 0;
+    private int mHostRecoveryAttempts = 0;
+    private int mConsecutiveRecoveries = 0;
+    private volatile long mLastHostRecoveryAt = 0L;
+    private volatile boolean mHostFlipPendingGadgetRestore = false;
+    private final AtomicBoolean mHostRecoveryRunning = new AtomicBoolean(false);
+    private volatile boolean mForceRecreateKernelNet = false;
+
+    // Xiaomi HyperOS / MIUI 3-finger screenshot auto-guard while Touchpad tab is active
+    private final Object mGestureGuardLock = new Object();
+    private volatile boolean mGestureGuardActive = false;
+    private volatile long mGestureGuardLeaseUntilMs = 0L;
+    private final AtomicBoolean mGestureGuardRestoring = new AtomicBoolean(false);
+    private final Map<String, String> mSavedGestureSettings = new LinkedHashMap<>();
+    private volatile Boolean mIsXiaomiMiuiDevice = null;
+
     private final Runnable mDebouncedLunCheck = () -> mWorker.execute(this::evaluateExternalLunState);
     private final Runnable mReplugNetRecovery = () -> mWorker.execute(this::recoverTetheringAfterReplug);
     private final Runnable mDelayedPopupLaunch = () -> {
-        if (!mVirtualDriveActive && !mHidActive && !mTransitioning && mUsbConnected && mUsbConfigured
+        if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive && "none".equals(mNetMode)
+                && !mTransitioning && mUsbConnected && mUsbConfigured
                 && SystemClock.elapsedRealtime() >= mSuppressPopupUntil) {
             if (isScreenUnlocked()) {
                 mPendingPopupOnUnlock = false;
@@ -297,13 +329,15 @@ public final class UsbCtl {
     }
 
     private static String normalizeUsbSpeed(String rawSpeed) {
-        if (rawSpeed != null) {
-            String s = rawSpeed.trim().toLowerCase(Locale.ROOT);
-            if ("ss".equals(s) || "usb3".equals(s) || "super".equals(s) || "super-speed".equals(s) || "super-speed-plus".equals(s)) {
-                return "ss";
-            }
+        if (rawSpeed == null || rawSpeed.trim().isEmpty()) {
+            return "ss";
         }
-        return "hs";
+        String s = rawSpeed.trim().toLowerCase(Locale.ROOT);
+        if ("hs".equals(s) || "usb2".equals(s) || "high".equals(s) || "high-speed".equals(s)
+                || "fs".equals(s) || "full-speed".equals(s)) {
+            return "hs";
+        }
+        return "ss";
     }
 
     private static String normalizeHidMode(String rawMode) {
@@ -407,8 +441,12 @@ public final class UsbCtl {
             return;
         }
         initAndroidContext();
-        log("=== GhostPort v" + VERSION + " (tether-dhcp-fix) daemon starting (PID=" + getMyPid() + ") ===");
+        log("=== GhostPort v" + VERSION + " daemon starting (PID=" + getMyPid() + ") ===");
         registerSystemServerDeathWatch();
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> restoreTouchpadGestureGuard("daemon_shutdown"), "GestureGuardShutdown"));
+        } catch (Throwable ignored) {
+        }
 
         initMassStorageNodes();
         ensureNcmFunctionReady();
@@ -425,6 +463,7 @@ public final class UsbCtl {
         }
 
         mWorker.execute(() -> {
+            restoreTouchpadGestureGuard("daemon_startup");
             // Clean any orphaned ghostport-engine from previous daemon crash if FFS isn't linked
             if (!isFfsStorageLinked()) {
                 stopFfsStorageEngine(true, true);
@@ -432,6 +471,7 @@ public final class UsbCtl {
             if (!isFfsHidLinked()) {
                 stopFfsHidEngine(true, true);
             }
+            destroyUnusedKernelNetFunctionsLocked();
             List<LunSpec> existing = readKernelActiveLuns();
             if (!existing.isEmpty()) {
                 log("Startup detected active LUNs: " + existing.size());
@@ -730,7 +770,8 @@ public final class UsbCtl {
                 Map<String, Object> req = JsonUtil.parseObject(body);
                 String rawStrategy = JsonUtil.str(req, "strategy", "auto").trim().toLowerCase(Locale.ROOT);
                 boolean pureBios = JsonUtil.bool(req, "pure_bios", false) || "pure_bios".equals(rawStrategy);
-                String usbSpeed = normalizeUsbSpeed(JsonUtil.str(req, "usb_speed", "hs"));
+                String defaultSpeed = pureBios ? "hs" : "ss";
+                String usbSpeed = normalizeUsbSpeed(JsonUtil.str(req, "usb_speed", defaultSpeed));
                 String engine = JsonUtil.str(req, "engine", "auto").trim().toLowerCase(Locale.ROOT);
                 if ("dvd".equals(engine) || "ffs_dvd".equals(engine) || "go".equals(engine) || "go_v5".equals(engine) || "ghostport_go".equals(engine)) {
                     engine = "ghostport_go";
@@ -930,6 +971,46 @@ public final class UsbCtl {
                 res.put("message", suspend ? "Charging suspended" : "Charging enabled");
                 return res;
             }
+            if ("POST".equals(method) && "/api/role".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                String targetPower = JsonUtil.str(req, "power_role", "").trim().toLowerCase(Locale.ROOT);
+                String targetRole = JsonUtil.str(req, "role", "").trim().toLowerCase(Locale.ROOT);
+                if (targetRole.isEmpty() && targetPower.isEmpty()) {
+                    targetRole = "device";
+                }
+                String msg;
+                if (!targetPower.isEmpty()) {
+                    boolean ok = setTypeCPowerRole(targetPower, "rpc_power_" + targetPower);
+                    msg = ok ? ("Power role switched to " + targetPower) : ("Requested power role " + targetPower);
+                } else if ("dual".equals(targetRole) || "auto".equals(targetRole) || "restore".equals(targetRole)) {
+                    mManualTypeCRole = "auto";
+                    restoreTypeCRoleDefaults();
+                    msg = "USB role set to Auto (smart DRP guard)";
+                } else if ("host".equals(targetRole) || "otg".equals(targetRole) || "host_source".equals(targetRole)) {
+                    boolean wantSource = "host_source".equals(targetRole);
+                    boolean ok = forceTypeCToHostRole("rpc_role_host", wantSource);
+                    msg = ok ? "Switched to USB Host (Master) role" : "Requested USB Host role; awaiting peer handshake";
+                } else if ("power_sink".equals(targetRole) || "power-sink".equals(targetRole)) {
+                    boolean ok = setTypeCPowerRole("sink", "rpc_power_sink");
+                    msg = ok ? "Power role switched to Sink (charging)" : "Requested Sink power role";
+                } else if ("power_source".equals(targetRole) || "power-source".equals(targetRole)) {
+                    boolean ok = setTypeCPowerRole("source", "rpc_power_source");
+                    msg = ok ? "Power role switched to Source (supplying power)" : "Requested Source power role";
+                } else if ("sink".equals(targetRole) || "lock".equals(targetRole)) {
+                    mManualTypeCRole = "device";
+                    lockTypeCPortTypeSinkHard("rpc_role_sink");
+                    forceTypeCBackToDeviceRole("rpc_role_sink", true);
+                    msg = "Locked USB role to Guest (Device)";
+                } else {
+                    mManualTypeCRole = "device";
+                    boolean ok = forceTypeCBackToDeviceRole("rpc_role_device", true);
+                    msg = ok ? "Switched to USB Guest (Device) role" : "Requested USB Guest (Device) role; awaiting peer handshake";
+                }
+                Map<String, Object> res = buildStatusMap();
+                res.put("ok", true);
+                res.put("message", msg);
+                return res;
+            }
             if ("POST".equals(method) && "/api/popup".equals(path)) {
                 launchUsbChooserActivity();
                 Map<String, Object> res = new LinkedHashMap<>();
@@ -1006,6 +1087,16 @@ public final class UsbCtl {
                 }
                 Map<String, Object> res = new LinkedHashMap<>();
                 res.put("ok", true);
+                return res;
+            }
+            if ("POST".equals(method) && "/api/hid/gesture_guard".equals(path)) {
+                Map<String, Object> req = JsonUtil.parseObject(body);
+                boolean block = JsonUtil.bool(req, "block", false);
+                boolean guarded = setTouchpadGestureGuard(block);
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("ok", true);
+                res.put("guarded", guarded);
+                res.put("xiaomi_supported", isXiaomiMiuiDevice());
                 return res;
             }
             return errorMap("Unknown endpoint: " + method + " " + path, 404);
@@ -1170,7 +1261,7 @@ public final class UsbCtl {
     }
 
     private void maybeTriggerUsbPopup(String reason) {
-        if (mVirtualDriveActive || mHidActive || mTransitioning) return;
+        if (mVirtualDriveActive || mHidActive || mCompositeCustomActive || !"none".equals(mNetMode) || mTransitioning) return;
         long now = SystemClock.elapsedRealtime();
         if (now < mSuppressPopupUntil) return;
         if (mDialogShownForSession) return;
@@ -1219,6 +1310,21 @@ public final class UsbCtl {
             syncAppTokenIfNeeded(false);
         }
 
+        // 0b. Auto-restore Xiaomi 3-finger screenshot guard if App paused/crashed/killed without releasing
+        if (mGestureGuardActive && SystemClock.elapsedRealtime() > mGestureGuardLeaseUntilMs) {
+            if (mGestureGuardRestoring.compareAndSet(false, true)) {
+                mWorker.execute(() -> {
+                    try {
+                        if (mGestureGuardActive && SystemClock.elapsedRealtime() > mGestureGuardLeaseUntilMs) {
+                            restoreTouchpadGestureGuard("lease_expired");
+                        }
+                    } finally {
+                        mGestureGuardRestoring.set(false);
+                    }
+                });
+            }
+        }
+
         String curUdc = readTrim(GADGET_DIR + "/UDC");
 
         // 1. Check external DriveDroid transitions or empty UDC self-heal
@@ -1232,8 +1338,68 @@ public final class UsbCtl {
                 }
             }
 
-            if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive) {
-                if (curUdc.isEmpty()) {
+            if ("host".equals(mManualTypeCRole)) {
+                // User explicitly chose manual Host/OTG mode: never fight it or touch Gadget HAL!
+                mHostFlipTicks = 0;
+                mEmptyUdcTicks = 0;
+            } else if (isGhostPortDeviceRoleWanted()) {
+                // Active GhostPort peripheral mode (NCM / RNDIS / Virtual Drive / HID) OR manual Guest lock:
+                // 1) Detect & recover from DRP Host-flip (classic iPadOS USB-C PD DR_Swap issue)
+                //    strictly serialized (never piles up mWorker queue or races with /api/mount).
+                long now = SystemClock.elapsedRealtime();
+                String kState = readTrim("/sys/class/android_usb/android0/state");
+                if ("CONFIGURED".equals(kState) && !curUdc.isEmpty() && !isTypeCFlippedToHost()) {
+                    mConsecutiveRecoveries = 0;
+                }
+                long cooldownMs = (mConsecutiveRecoveries >= 3) ? 15000L : 4500L;
+                if (isTypeCFlippedToHost()) {
+                    mHostFlipTicks++;
+                    if (mHostFlipTicks >= 2 && !mHostRecoveryRunning.get()
+                            && (now - mLastHostRecoveryAt) > cooldownMs) {
+                        mHostFlipTicks = 0;
+                        mLastHostRecoveryAt = now;
+                        if (mHostRecoveryRunning.compareAndSet(false, true)) {
+                            mWorker.execute(() -> {
+                                try {
+                                    forceTypeCBackToDeviceRole("watchdog_ipad_host_flip", false);
+                                } finally {
+                                    mLastHostRecoveryAt = SystemClock.elapsedRealtime();
+                                    mHostRecoveryRunning.set(false);
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    mHostFlipTicks = 0;
+                    String dataRole = readTrim("/sys/class/typec/port0/data_role");
+                    boolean isDeviceRole = dataRole.isEmpty() || dataRole.contains("[device]");
+                    boolean netDead = !"none".equals(mNetMode) && (mFfsNetProc == null || !mFfsNetProc.isAlive());
+                    if (isDeviceRole && !mHostRecoveryRunning.get()
+                            && (mHostFlipPendingGadgetRestore || curUdc.isEmpty() || netDead)) {
+                        mEmptyUdcTicks++;
+                        if ((mHostFlipPendingGadgetRestore || mEmptyUdcTicks >= 4)
+                                && (now - mLastSelfHealAt) > cooldownMs) {
+                            mEmptyUdcTicks = 0;
+                            mLastSelfHealAt = now;
+                            mHostFlipPendingGadgetRestore = false;
+                            if (mHostRecoveryRunning.compareAndSet(false, true)) {
+                                mWorker.execute(() -> {
+                                    try {
+                                        mConsecutiveRecoveries++;
+                                        recoverActiveGhostPortAfterRoleRestore();
+                                    } finally {
+                                        mLastSelfHealAt = SystemClock.elapsedRealtime();
+                                        mHostRecoveryRunning.set(false);
+                                    }
+                                });
+                            }
+                        }
+                    } else {
+                        mEmptyUdcTicks = 0;
+                    }
+                }
+            } else if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive) {
+                if (curUdc.isEmpty() && !isTypeCFlippedToHost() && isUdcPeripheralReadyNow()) {
                     mEmptyUdcTicks++;
                     long now = SystemClock.elapsedRealtime();
                     if (mEmptyUdcTicks >= 4 && (now - mLastSelfHealAt) > 8000L) {
@@ -1417,23 +1583,57 @@ public final class UsbCtl {
         return false;
     }
 
+    private static boolean isInGlobalMountNamespace() {
+        try {
+            Path selfNs = Files.readSymbolicLink(Paths.get("/proc/self/ns/mnt"));
+            Path initNs = Files.readSymbolicLink(Paths.get("/proc/1/ns/mnt"));
+            return selfNs.equals(initNs);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private void ensureFunctionFsMounted(String fsName, String mntDirPath, String funcDirPath, String engineRole) throws IOException {
+        File funcDir = new File(funcDirPath);
+        if (!funcDir.isDirectory() && !funcDir.mkdirs()) {
+            throw new IOException("Failed to mkdir " + funcDirPath);
+        }
+        File mntDir = new File(mntDirPath);
+        if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
+            throw new IOException("Failed to mkdir " + mntDirPath);
+        }
+        if (isPathMounted(mntDirPath) && new File(mntDirPath, "ep0").exists()) {
+            return;
+        }
+        CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", fsName, mntDirPath);
+        if (mr.code == 0 && new File(mntDirPath, "ep0").exists()) {
+            return;
+        }
+        // Recover cleanly from stale FunctionFS mount or EBUSY across mount namespaces
+        log("mount functionfs " + fsName + " failed (" + mr.out + "); attempting recovery (globalNs=" + isInGlobalMountNamespace() + ")");
+        for (int pid : findEnginePidsByRole(engineRole)) {
+            execQuiet("/system/bin/kill", "-9", String.valueOf(pid));
+        }
+        execQuiet("/system/bin/umount", mntDirPath);
+        execQuiet("/system/bin/umount", "-l", mntDirPath);
+        if (!isInGlobalMountNamespace() && new File("/system/bin/nsenter").canExecute()) {
+            execQuiet("/system/bin/nsenter", "-t", "1", "-m", "--", "/system/bin/umount", mntDirPath);
+            execQuiet("/system/bin/nsenter", "-t", "1", "-m", "--", "/system/bin/umount", "-l", mntDirPath);
+        }
+        sleepQuiet(80L);
+        if (isPathMounted(mntDirPath) && new File(mntDirPath, "ep0").exists()) {
+            return;
+        }
+        CmdRes mr2 = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", fsName, mntDirPath);
+        if (mr2.code != 0 || !new File(mntDirPath, "ep0").exists()) {
+            throw new IOException("mount functionfs " + fsName + " failed: " + (mr2.out.isEmpty() ? mr.out : mr2.out));
+        }
+    }
+
     private void startFfsStorageEngine(List<LunSpec> specs) {
         stopFfsStorageEngine(false);
         try {
-            File funcDir = new File(FFS_STORAGE_FUNC_DIR);
-            if (!funcDir.isDirectory() && !funcDir.mkdirs()) {
-                throw new IOException("Failed to mkdir " + FFS_STORAGE_FUNC_DIR);
-            }
-            File mntDir = new File(FFS_STORAGE_MNT_DIR);
-            if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
-                throw new IOException("Failed to mkdir " + FFS_STORAGE_MNT_DIR);
-            }
-            if (!isPathMounted(FFS_STORAGE_MNT_DIR)) {
-                CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", "ghostport", FFS_STORAGE_MNT_DIR);
-                if (mr.code != 0) {
-                    throw new IOException("mount functionfs ghostport failed: " + mr.out);
-                }
-            }
+            ensureFunctionFsMounted("ghostport", FFS_STORAGE_MNT_DIR, FFS_STORAGE_FUNC_DIR, "storage");
             deletePathSilent(STORAGE_READY_PATH);
 
             List<String> cmd = new ArrayList<>();
@@ -1495,6 +1695,9 @@ public final class UsbCtl {
             if (!forceProcScan && mFfsStorageProc == null && !mVirtualDriveActive && !isFfsStorageLinked()) {
                 if (unmountFs && new File(FFS_STORAGE_MNT_DIR, "ep0").exists()) {
                     execQuiet("/system/bin/umount", FFS_STORAGE_MNT_DIR);
+                    if (new File(FFS_STORAGE_MNT_DIR, "ep0").exists()) {
+                        execQuiet("/system/bin/umount", "-l", FFS_STORAGE_MNT_DIR);
+                    }
                 }
                 return;
             }
@@ -1535,6 +1738,9 @@ public final class UsbCtl {
             deletePathSilent(STORAGE_READY_PATH);
             if (unmountFs && new File(FFS_STORAGE_MNT_DIR, "ep0").exists()) {
                 execQuiet("/system/bin/umount", FFS_STORAGE_MNT_DIR);
+                if (new File(FFS_STORAGE_MNT_DIR, "ep0").exists()) {
+                    execQuiet("/system/bin/umount", "-l", FFS_STORAGE_MNT_DIR);
+                }
             }
         } catch (Throwable t) {
             log("stopFfsStorageEngine note: " + t);
@@ -1547,20 +1753,7 @@ public final class UsbCtl {
             if (!new File(ENGINE_BIN).canExecute()) {
                 throw new IOException("GhostPort 引擎二进制缺失或无执行权限: " + ENGINE_BIN);
             }
-            File funcDir = new File(FFS_HID_FUNC_DIR);
-            if (!funcDir.isDirectory() && !funcDir.mkdirs()) {
-                throw new IOException("Failed to mkdir " + FFS_HID_FUNC_DIR);
-            }
-            File mntDir = new File(FFS_HID_MNT_DIR);
-            if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
-                throw new IOException("Failed to mkdir " + FFS_HID_MNT_DIR);
-            }
-            if (!isPathMounted(FFS_HID_MNT_DIR)) {
-                CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", "gphid", FFS_HID_MNT_DIR);
-                if (mr.code != 0) {
-                    throw new IOException("mount functionfs gphid failed: " + mr.out);
-                }
-            }
+            ensureFunctionFsMounted("gphid", FFS_HID_MNT_DIR, FFS_HID_FUNC_DIR, "hid");
             deletePathSilent(HID_READY_PATH);
 
             List<String> cmd = new ArrayList<>();
@@ -1690,7 +1883,7 @@ public final class UsbCtl {
             }
             if (ifname.isEmpty() || ifname.contains("(") || ifname.contains(" ")) ifname = "usb0";
             writeSilent(funcDir + "/os_desc/interface.ncm/compatible_id", "WINNCM");
-            writeSilent(funcDir + "/qmult", "10");
+            writeSilent(funcDir + "/qmult", "16");
             return new String[]{funcDir, ifname};
         } catch (Throwable t) {
             log("prepareKernelNcmBackend note: " + t);
@@ -1711,7 +1904,7 @@ public final class UsbCtl {
             }
             writeSilent(GP_RNDIS_FUNC_DIR + "/os_desc/interface.rndis/compatible_id", "RNDIS");
             writeSilent(GP_RNDIS_FUNC_DIR + "/os_desc/interface.rndis/sub_compatible_id", "5162001");
-            writeSilent(GP_RNDIS_FUNC_DIR + "/qmult", "10");
+            writeSilent(GP_RNDIS_FUNC_DIR + "/qmult", "16");
             return new String[]{GP_RNDIS_FUNC_DIR, ifname};
         } catch (Throwable t) {
             log("prepareKernelRndisBackend note: " + t);
@@ -1755,20 +1948,7 @@ public final class UsbCtl {
             }
 
             if (engineMode.startsWith("ffs-")) {
-                File fDir = new File(FFS_NET_FUNC_DIR);
-                if (!fDir.isDirectory() && !fDir.mkdirs()) {
-                    throw new IOException("Failed to mkdir " + FFS_NET_FUNC_DIR);
-                }
-                File mntDir = new File(FFS_NET_MNT_DIR);
-                if (!mntDir.isDirectory() && !mntDir.mkdirs()) {
-                    throw new IOException("Failed to mkdir " + FFS_NET_MNT_DIR);
-                }
-                if (!isPathMounted(FFS_NET_MNT_DIR)) {
-                    CmdRes mr = runCmd(5000L, "/system/bin/mount", "-t", "functionfs", "gpnet", FFS_NET_MNT_DIR);
-                    if (mr.code != 0) {
-                        throw new IOException("mount functionfs gpnet failed: " + mr.out);
-                    }
-                }
+                ensureFunctionFsMounted("gpnet", FFS_NET_MNT_DIR, FFS_NET_FUNC_DIR, "net");
             }
 
             deletePathSilent(NET_READY_PATH);
@@ -1843,6 +2023,9 @@ public final class UsbCtl {
                         execQuiet("/system/bin/umount", "-l", FFS_NET_MNT_DIR);
                     }
                 }
+                if (unmountFs) {
+                    destroyUnusedKernelNetFunctionsLocked();
+                }
                 return;
             }
             boolean reapedOwned = false;
@@ -1890,8 +2073,51 @@ public final class UsbCtl {
                     execQuiet("/system/bin/umount", "-l", FFS_NET_MNT_DIR);
                 }
             }
+            if (unmountFs) {
+                destroyUnusedKernelNetFunctionsLocked();
+            }
         } catch (Throwable t) {
             log("stopSelfNetEngine note: " + t);
+        }
+    }
+
+    /**
+     * CRITICAL Linux 6.12 CVE-2026-43421 Mitigation (u_ether / f_ncm / f_rndis):
+     * On unpatched GKI 6.12 kernels (lacking gether_detach_gadget), leaving ncm.gp0 or rndis.gp0
+     * allocated after unlinking keeps its net_device (usb0) registered with dev.parent pinned to
+     * the old usb_gadget->dev. When dwc3-msm later enters Host mode (destroying gadget.0),
+     * dev_name(usb0->dev.parent) becomes NULL and the very next netlink RTM_GETLINK
+     * (rtnl_fill_ifinfo -> IFLA_PARENT_DEV_NAME -> strlen(NULL)) causes an immediate Kernel Panic!
+     * Removing unused ncm.gp0 / rndis.gp0 via rmdir invokes ncm_free_inst -> unregister_netdev()
+     * immediately, completely eliminating the dangling net_device.
+     */
+    private void destroyUnusedKernelNetFunctionsLocked() {
+        try {
+            List<String> linked = listConfigFunctionTargets();
+            destroyKernelNetFuncIfUnlinked(GP_NCM_FUNC_DIR, "ncm.gp0", linked);
+            destroyKernelNetFuncIfUnlinked(GP_RNDIS_FUNC_DIR, "rndis.gp0", linked);
+        } catch (Throwable t) {
+            log("destroyUnusedKernelNetFunctionsLocked note: " + t);
+        }
+    }
+
+    private void destroyKernelNetFuncIfUnlinked(String funcDirPath, String token, List<String> linked) {
+        File dir = new File(funcDirPath);
+        if (!dir.isDirectory()) return;
+        for (String t : linked) {
+            if (t.contains(token)) return;
+        }
+        String ifname = readTrim(funcDirPath + "/ifname");
+        if (!ifname.isEmpty() && !ifname.contains("%") && new File("/sys/class/net/" + ifname).exists()) {
+            execQuiet("/system/bin/ip", "link", "set", "dev", ifname, "down");
+        }
+        boolean deleted = dir.delete();
+        if (!deleted && dir.isDirectory()) {
+            execQuiet("/system/bin/rmdir", funcDirPath);
+            deleted = !dir.isDirectory();
+        }
+        if (deleted) {
+            log("Destroyed unused kernel net function " + token + " (unregistered " + (ifname.isEmpty() ? "netdev" : ifname) + "; CVE-2026-43421 guard)");
         }
     }
 
@@ -1955,8 +2181,12 @@ public final class UsbCtl {
                     if (!composite) {
                         parkAndroidUsbAtZero(prevMode);
                     }
+                    if ("host".equals(mManualTypeCRole)) mManualTypeCRole = "auto";
+                    ensureDeviceRoleBeforeUdcBind("mount_luns_pre");
                     freezeGadgetHal();
                 } else {
+                    if ("host".equals(mManualTypeCRole)) mManualTypeCRole = "auto";
+                    ensureDeviceRoleBeforeUdcBind("mount_luns_update");
                     log("Updating virtual drives: " + specs.size() + " LUN(s) [strategy=" + strategy
                             + ", speed=" + normSpeed
                             + ", engine=" + (useGoEngine ? "ghostport_go" : "kernel_msc")
@@ -1980,6 +2210,7 @@ public final class UsbCtl {
                     writeSilent(OS_DESC_DIR + "/use", "0");
                     deletePathSilent(OS_DESC_LINK);
                     clearConfigFunctionLinks();
+                    stopSelfNetEngine(true, false);
                 } else {
                     // Composite Coexistence Mode: keep existing MTP/ADB/etc., remove stale storage & HID links
                     removeStorageLinksOnly();
@@ -2070,8 +2301,11 @@ public final class UsbCtl {
                     writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
                     writeSilent(GADGET_DIR + "/idVendor", "0x0525");
                     writeSilent(GADGET_DIR + "/idProduct", pidStr);
-                    writeSilent(CONFIG_DIR + "/MaxPower", superSpeed ? "500" : "200");
-                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    // Declare Self-Powered (0xC0) + 100mA so battery-powered USB-C hosts (iPadOS!) never
+                    // trip over-current protection or initiate PD DR_Swap/PR_Swap to flip the phone into Host!
+                    writeSilent(CONFIG_DIR + "/MaxPower", "100");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0xC0");
+                    lockTypeCDevicePreference();
                     writeSilent(CONFIG_DIR + "/strings/0x409/configuration", cfgStr);
                     writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
                     writeSilent(GADGET_DIR + "/strings/0x409/product", productStr);
@@ -2112,6 +2346,18 @@ public final class UsbCtl {
                 mActiveEngine = useGoEngine ? "ghostport_go" : "kernel_msc";
                 mManagedByRpc = managedByRpc;
                 mVirtualDriveActive = true;
+                if (!composite) {
+                    mNetMode = "none";
+                    sActiveNetMode = "none";
+                    mNetBackend = "none";
+                    mNetFuncDir = "";
+                    mNetIface = "";
+                    mDesiredNetOnReplug = "none";
+                    mNetReplugPending = false;
+                    mCompositeCustomActive = false;
+                    mAdbEnabled = false;
+                    mMtpEnabled = false;
+                }
                 log("Virtual drives active on UDC=" + readTrim(GADGET_DIR + "/UDC")
                         + " (strategy=" + strategy + ", speed=" + mUsbSpeed + ", engine=" + mActiveEngine
                         + ", hidMode=" + (keepHid ? stackedHidMode : "none") + ", count=" + specs.size() + ")");
@@ -2388,9 +2634,12 @@ public final class UsbCtl {
                     preStartedHid = true;
                 }
 
-                // Keep running self-owned kernel net engine alive across UDC rebind if same protocol;
-                // stop FunctionFS net engine before UDC=none to prevent kernel functionfs_unbind deadlock.
-                boolean reuseKernelNet = hasNet && mFfsNetProc != null && mFfsNetProc.isAlive()
+                // Keep running self-owned kernel net engine alive across UDC rebind if same protocol
+                // AND NOT recovering from a Host-flip (where gadget.0 was recreated and old usb0->dev.parent
+                // would be dangling under Linux 6.12 CVE-2026-43421!).
+                boolean forceRecreateNet = mForceRecreateKernelNet;
+                mForceRecreateKernelNet = false;
+                boolean reuseKernelNet = !forceRecreateNet && hasNet && mFfsNetProc != null && mFfsNetProc.isAlive()
                         && netMode.equals(mNetMode)
                         && mNetBackend.startsWith("kernel_")
                         && !mNetFuncDir.isEmpty() && new File(mNetFuncDir).isDirectory();
@@ -2401,7 +2650,10 @@ public final class UsbCtl {
                 if (!preStartedHid) stopFfsHidEngine(false);
                 if (!reuseKernelNet) stopSelfNetEngine(false, false);
 
-                // 4. Freeze vendor.usbgadget-hal and perform ultra-short atomic ConfigFS re-link.
+                // 4. Reclaim Device role BEFORE freezing HAL (avoids blocking UsbPort HAL calls!),
+                //    then freeze vendor.usbgadget-hal and perform ultra-short atomic ConfigFS re-link.
+                if ("host".equals(mManualTypeCRole)) mManualTypeCRole = "auto";
+                ensureDeviceRoleBeforeUdcBind("composite_pre_freeze");
                 boolean adbWasBound = !isUdcEmpty() && isAdbLinkedInConfig();
                 long adbEp1InoBefore = adbWasBound ? getFileInode("/dev/usb-ffs/adb/ep1") : -1L;
                 freezeGadgetHal();
@@ -2415,6 +2667,7 @@ public final class UsbCtl {
                     if (reuseKernelNet) {
                         netFuncTarget = mNetFuncDir;
                     } else {
+                        destroyUnusedKernelNetFunctionsLocked();
                         netFuncTarget = startSelfNetEngine(netMode);
                     }
                 } else {
@@ -2484,8 +2737,9 @@ public final class UsbCtl {
                     writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
                     writeSilent(GADGET_DIR + "/idVendor", "0x05AC");
                     writeSilent(GADGET_DIR + "/idProduct", "0x0265");
-                    writeSilent(CONFIG_DIR + "/MaxPower", "200");
-                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    writeSilent(CONFIG_DIR + "/MaxPower", "100");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0xC0");
+                    lockTypeCDevicePreference();
                     writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "Apple Inc.");
                     writeSilent(GADGET_DIR + "/strings/0x409/product", "Magic Trackpad 2");
                     writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "Magic Trackpad 2");
@@ -2519,7 +2773,7 @@ public final class UsbCtl {
                     else if (comboMask == (0x01 | 0x40)) pidStr = "0xa4ae";
                     else pidStr = String.format(Locale.ROOT, "0xb0%02x", comboMask);
 
-                    boolean superSpeed = "ss".equals(normSpeed) || (!hasStorage && hasNet);
+                    boolean superSpeed = !"hs".equals(normSpeed);
                     writeSilent(GADGET_DIR + "/max_speed", superSpeed ? "super-speed-plus" : "high-speed");
                     writeSilent(GADGET_DIR + "/bcdUSB", superSpeed ? "0x0210" : "0x0200");
                     writeSilent(GADGET_DIR + "/bcdDevice", "0x0120");
@@ -2544,20 +2798,30 @@ public final class UsbCtl {
 
                     writeSilent(GADGET_DIR + "/idVendor", "0x0525");
                     writeSilent(GADGET_DIR + "/idProduct", pidStr);
-                    writeSilent(CONFIG_DIR + "/MaxPower", (superSpeed || hasNet) ? "500" : "200");
-                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
+                    // Self-Powered (0xC0) + 100mA: critical for iPadOS USB-C stability (prevents host over-current & PD role swap)
+                    writeSilent(CONFIG_DIR + "/MaxPower", "100");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0xC0");
+                    lockTypeCDevicePreference();
                     String productStr = "GhostPort " + String.join("+", nameParts);
                     writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
                     writeSilent(GADGET_DIR + "/strings/0x409/product", productStr);
                     writeSilent(CONFIG_DIR + "/strings/0x409/configuration", String.join("_", nameParts).toLowerCase(Locale.ROOT));
                     writeSilent(GADGET_DIR + "/strings/0x409/serialnumber", buildBotSerial());
 
-                    // Link functions in deterministic order: Storage (Interface 0!) -> Network -> MTP -> HID -> ADB
+                    // Link functions in deterministic order:
+                    // CRITICAL: Userspace FunctionFS network (ffs.gpnet) encodes IAD bFirstInterface=0
+                    // and Linux f_fs.c does NOT remap IAD.bFirstInterface; placing ffs.gpnet at function0
+                    // guarantees IAD(firstIF=0, count=2) matches IF0/IF1 with zero Windows usbccgp Code 10
+                    // (0xC000009C) conflict! Pure BIOS (hasNet=false) & kernel ncm.gp0 keep Storage at IF0.
                     int slot = 0;
+                    boolean ffsNetFirst = hasNet && FFS_NET_FUNC_DIR.equals(netFuncTarget);
+                    if (ffsNetFirst) {
+                        Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(netFuncTarget));
+                    }
                     if (hasStorage && storageFuncTarget != null) {
                         Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(storageFuncTarget));
                     }
-                    if (hasNet && netFuncTarget != null) {
+                    if (hasNet && !ffsNetFirst && netFuncTarget != null) {
                         Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(netFuncTarget));
                     }
                     if (mtpOn) {
@@ -2591,7 +2855,7 @@ public final class UsbCtl {
                 }
 
                 boolean multiLayer = (hasStorage ? 1 : 0) + (hasNet ? 1 : 0) + (adbOn ? 1 : 0) + (mtpOn ? 1 : 0) + (hasHid ? 1 : 0) > 1;
-                String effectiveSpeed = (!pureApple && ("ss".equals(normSpeed) || (!hasStorage && hasNet))) ? "ss" : normSpeed;
+                String effectiveSpeed = pureApple ? "hs" : normSpeed;
                 mActiveLuns = specs;
                 mVirtualDriveActive = hasStorage;
                 mManagedByRpc = hasStorage && managedByRpc;
@@ -2624,7 +2888,9 @@ public final class UsbCtl {
                 try {
                     clearConfigFunctionLinks();
                     deletePathSilent(OS_DESC_LINK);
+                    destroyUnusedKernelNetFunctionsLocked();
                     restoreStockDescriptorsOnly();
+                    restoreTypeCRoleDefaults();
                     resumeGadgetHal();
                     waitHalResumed(150L);
                     callHalSetFunctions(isAdbReady() ? (FUNC_MTP | FUNC_ADB) : FUNC_MTP);
@@ -2690,6 +2956,7 @@ public final class UsbCtl {
                 writeSilent(MSC_FUNC_DIR + "/stall", "0");
 
                 restoreStockDescriptorsOnly();
+                restoreTypeCRoleDefaults();
                 setPropSafe("sys.usb.state", "mtp");
                 setPropSafe("vendor.usb.state", "mtp");
 
@@ -2717,7 +2984,7 @@ public final class UsbCtl {
                 mVirtualDriveActive = false;
                 mManagedByRpc = false;
                 mMountStrategy = "pure";
-                mUsbSpeed = "hs";
+                mUsbSpeed = "ss";
                 mRequestedEngine = "auto";
                 mActiveEngine = "none";
                 mHidActive = false;
@@ -2802,6 +3069,9 @@ public final class UsbCtl {
     // ==================== 3-Mode USB HID Controller (Mouse / Win PTP / Apple Magic Trackpad 2) ====================
 
     private void setHidEnabledInternal(boolean enable, String rawMode, boolean composite) {
+        if (!enable) {
+            restoreTouchpadGestureGuard("hid_disabled");
+        }
         synchronized (mUsbLock) {
             if (!enable) {
                 if (!mHidActive && !isHidLinked() && mFfsHidProc == null) return;
@@ -2836,6 +3106,176 @@ public final class UsbCtl {
             boolean adb = keepOthers && (mAdbEnabled || isAdbLinkedInConfig());
             boolean mtp = keepOthers && mMtpEnabled;
             applyCompositeGadgetLocked(luns, mManagedByRpc, mRequestedEngine, mUsbSpeed, mode, net, adb, mtp);
+        }
+    }
+
+    private boolean isXiaomiMiuiDevice() {
+        Boolean cached = mIsXiaomiMiuiDevice;
+        if (cached != null) return cached;
+        boolean res = false;
+        try {
+            String miui = SystemProperties.get("ro.miui.ui.version.name", "");
+            String mios = SystemProperties.get("ro.mi.os.version.name", "");
+            String mfr = SystemProperties.get("ro.product.manufacturer", "").toLowerCase(Locale.ROOT);
+            res = !miui.isEmpty() || !mios.isEmpty()
+                    || mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco");
+        } catch (Throwable ignored) {
+        }
+        mIsXiaomiMiuiDevice = res;
+        return res;
+    }
+
+    private static boolean isSafeSettingToken(String s) {
+        if (s == null || s.isEmpty() || s.length() > 64) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Temporarily suppresses Xiaomi HyperOS / MIUI 3-finger gestures (screenshot, partial screenshot,
+     * split-screen) while the GhostPort touchpad is actively open in foreground.
+     *
+     * On HyperOS 1/2/3 & modern MIUI (verified in MiuiMultiFingerGestureManager), toggles only the
+     * transient master kill-switch `Settings.System.enable_three_gesture` (1 -> 0) in ~35ms without
+     * altering user shortcut bindings; falls back to saving/disabling legacy `three_gesture_*` keys
+     * on older MIUI builds lacking `enable_three_gesture`.
+     */
+    private boolean setTouchpadGestureGuard(boolean block) {
+        if (!block) {
+            restoreTouchpadGestureGuard("rpc_release");
+            return false;
+        }
+        if (!isXiaomiMiuiDevice()) {
+            return false;
+        }
+        synchronized (mGestureGuardLock) {
+            mGestureGuardLeaseUntilMs = SystemClock.elapsedRealtime() + GESTURE_GUARD_LEASE_MS;
+            if (mGestureGuardActive) {
+                return true;
+            }
+            CmdRes masterRes = runCmd(2500L, "/system/bin/settings", "get", "system", "enable_three_gesture");
+            String masterVal = (masterRes.code == 0 && masterRes.out != null) ? masterRes.out.trim() : "";
+            if ("1".equals(masterVal)) {
+                mSavedGestureSettings.clear();
+                mSavedGestureSettings.put("enable_three_gesture", "1");
+                persistGestureGuardBackupLocked();
+                CmdRes putRes = runCmd(2500L, "/system/bin/settings", "put", "system", "enable_three_gesture", "0");
+                if (putRes.code == 0) {
+                    mGestureGuardActive = true;
+                    log("Touchpad gesture guard ON (Xiaomi enable_three_gesture 1 -> 0)");
+                    return true;
+                }
+                mSavedGestureSettings.clear();
+                deletePathSilent(GESTURE_GUARD_BACKUP_PATH);
+                log("Touchpad gesture guard failed to set enable_three_gesture=0: " + putRes.out);
+                return false;
+            }
+            if ("0".equals(masterVal)) {
+                // Already disabled by user or system; do not interfere.
+                return false;
+            }
+
+            // Legacy MIUI fallback (no enable_three_gesture master key)
+            StringBuilder q = new StringBuilder();
+            for (String k : LEGACY_MIUI_THREE_FINGER_KEYS) {
+                q.append("echo ").append(k).append("=$(/system/bin/settings get system ").append(k).append("); ");
+            }
+            CmdRes legacyRes = runCmd(3000L, "/system/bin/sh", "-c", q.toString());
+            if (legacyRes.code != 0 || legacyRes.out == null) {
+                return false;
+            }
+            Map<String, String> toSave = new LinkedHashMap<>();
+            StringBuilder applyCmd = new StringBuilder();
+            for (String line : legacyRes.out.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String k = line.substring(0, eq).trim();
+                String v = line.substring(eq + 1).trim();
+                if (!isSafeSettingToken(k) || v.isEmpty() || "null".equals(v) || "none".equals(v) || "0".equals(v)) {
+                    continue;
+                }
+                if (!isSafeSettingToken(v)) continue;
+                toSave.put(k, v);
+                String disVal = "three_gesture_screenshot".equals(k) ? "0" : "none";
+                applyCmd.append("/system/bin/settings put system ").append(k).append(' ').append(disVal).append("; ");
+            }
+            if (toSave.isEmpty()) {
+                return false;
+            }
+            mSavedGestureSettings.clear();
+            mSavedGestureSettings.putAll(toSave);
+            persistGestureGuardBackupLocked();
+            CmdRes disRes = runCmd(3000L, "/system/bin/sh", "-c", applyCmd.toString());
+            if (disRes.code == 0) {
+                mGestureGuardActive = true;
+                log("Touchpad gesture guard ON (legacy MIUI keys=" + toSave.keySet() + ")");
+                return true;
+            }
+            mSavedGestureSettings.clear();
+            deletePathSilent(GESTURE_GUARD_BACKUP_PATH);
+            return false;
+        }
+    }
+
+    private void persistGestureGuardBackupLocked() {
+        try {
+            Map<String, Object> obj = new LinkedHashMap<>();
+            for (Map.Entry<String, String> e : mSavedGestureSettings.entrySet()) {
+                obj.put(e.getKey(), e.getValue());
+            }
+            writeFileText(GESTURE_GUARD_BACKUP_PATH, JsonUtil.stringify(obj));
+        } catch (Throwable t) {
+            log("persistGestureGuardBackupLocked error: " + t);
+        }
+    }
+
+    private void restoreTouchpadGestureGuard(String reason) {
+        synchronized (mGestureGuardLock) {
+            File backup = new File(GESTURE_GUARD_BACKUP_PATH);
+            if (!mGestureGuardActive && mSavedGestureSettings.isEmpty() && !backup.exists()) {
+                return;
+            }
+            if (mSavedGestureSettings.isEmpty() && backup.exists()) {
+                try {
+                    String raw = readTrim(GESTURE_GUARD_BACKUP_PATH);
+                    if (!raw.isEmpty()) {
+                        Map<String, Object> parsed = JsonUtil.parseObject(raw);
+                        for (Map.Entry<String, Object> e : parsed.entrySet()) {
+                            if (e.getKey() != null && e.getValue() != null) {
+                                String k = e.getKey().trim();
+                                String v = String.valueOf(e.getValue()).trim();
+                                if (isSafeSettingToken(k) && isSafeSettingToken(v)) {
+                                    mSavedGestureSettings.put(k, v);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    log("restoreTouchpadGestureGuard parse backup error: " + t);
+                }
+            }
+            if (!mSavedGestureSettings.isEmpty()) {
+                StringBuilder restoreCmd = new StringBuilder();
+                for (Map.Entry<String, String> e : mSavedGestureSettings.entrySet()) {
+                    if (isSafeSettingToken(e.getKey()) && isSafeSettingToken(e.getValue())) {
+                        restoreCmd.append("/system/bin/settings put system ")
+                                .append(e.getKey()).append(' ').append(e.getValue()).append("; ");
+                    }
+                }
+                if (restoreCmd.length() > 0) {
+                    runCmd(3000L, "/system/bin/sh", "-c", restoreCmd.toString());
+                    log("Touchpad gesture guard OFF (" + reason + ", restored=" + mSavedGestureSettings + ")");
+                }
+            }
+            mSavedGestureSettings.clear();
+            mGestureGuardActive = false;
+            mGestureGuardLeaseUntilMs = 0L;
+            deletePathSilent(GESTURE_GUARD_BACKUP_PATH);
         }
     }
 
@@ -2945,6 +3385,7 @@ public final class UsbCtl {
             if (!"rndis".equals(target) && !"ncm".equals(target)) {
                 // ALWAYS clear TetheringManager RequestTracker when leaving tether modes (prevents stuck result=18!)
                 stopAllUsbTetheringLocked(isTetherNow);
+                destroyUnusedKernelNetFunctionsLocked();
             } else if ("rndis".equals(target) && ((cur & FUNC_NCM) != 0 || curLinks.contains("ncm") || isNetworkIfaceUp("ncm0"))) {
                 parkAndroidUsbAtZero("ncm");
             } else if ("ncm".equals(target) && ((cur & FUNC_RNDIS) != 0 || curLinks.contains("rndis") || isNetworkIfaceUp("rndis0"))) {
@@ -3397,6 +3838,7 @@ public final class UsbCtl {
             }
             clearConfigFunctionLinks();
             deletePathSilent(OS_DESC_LINK);
+            destroyUnusedKernelNetFunctionsLocked();
             if (staleMsc) {
                 stopFfsStorageEngine(true, true);
                 stopFfsHidEngine(true, true);
@@ -4364,7 +4806,510 @@ public final class UsbCtl {
         return false;
     }
 
-    // ==================== HAL Signal & ConfigFS Helpers ====================
+    // ==================== Type-C DRP Host-Flip Prevention & Auto-Recovery ====================
+
+    private static final String TYPEC_PORT0_DIR = "/sys/class/typec/port0";
+
+    private boolean isGhostPortDeviceRoleWanted() {
+        if ("host".equals(mManualTypeCRole)) return false;
+        if ("device".equals(mManualTypeCRole)) return true;
+        return mVirtualDriveActive || mHidActive || mCompositeCustomActive || !"none".equals(mNetMode);
+    }
+
+    private void lockTypeCDevicePreference() {
+        try {
+            File prefFile = new File(TYPEC_PORT0_DIR + "/preferred_role");
+            if (!prefFile.exists()) return;
+            String raw = readTrim(prefFile.getAbsolutePath());
+            // Qualcomm ucsi-glink exposes an empty read-only preferred_role node; skip silently when empty
+            if (raw.isEmpty()) return;
+            if (mSavedTypeCPreferredRole == null) {
+                String saved = extractActiveBracketToken(raw);
+                mSavedTypeCPreferredRole = saved.isEmpty() ? "none" : saved;
+            }
+            if (!raw.contains("[sink]") && !"sink".equals(raw)) {
+                writeSilent(prefFile.getAbsolutePath(), "sink");
+                log("Type-C guard: set preferred_role=sink (saved=" + mSavedTypeCPreferredRole + ")");
+            }
+        } catch (Throwable t) {
+            log("lockTypeCDevicePreference note: " + t);
+        }
+    }
+
+    private void lockTypeCPortTypeSinkHard(String reason) {
+        try {
+            lockTypeCDevicePreference();
+            File pt = new File(TYPEC_PORT0_DIR + "/port_type");
+            if (pt.exists() && pt.canWrite()) {
+                String cur = readTrim(pt.getAbsolutePath());
+                if (!cur.contains("[sink]") && !"sink".equals(cur)) {
+                    writeSilent(pt.getAbsolutePath(), "sink");
+                    mTypeCPortTypeLockedSink = true;
+                    log("Type-C guard (" + reason + "): locked port_type=sink");
+                }
+            }
+            // NOTE: NEVER write directly to Qualcomm a600000.ssusb/mode or a600000.ssusb-role-switch/role!
+            // Bypassing ucsi_glink crashes ADSP/PMIC GLINK (~13s SSR) and tears down gadget.0 behind
+            // ConfigFS's back. Always negotiate cleanly through standard /sys/class/typec/port0/* UCSI!
+        } catch (Throwable t) {
+            log("lockTypeCPortTypeSinkHard note: " + t);
+        }
+    }
+
+    private boolean isUdcPeripheralReadyNow() {
+        String[] entries = new File("/sys/class/udc").list();
+        if (entries == null || entries.length == 0) return false;
+        File ssusbMode = new File("/sys/devices/platform/soc/a600000.ssusb/mode");
+        if (ssusbMode.exists()) {
+            // Read-only check: wait until dwc3_otg_start_peripheral finishes leaving idle/host state!
+            String m = readTrim(ssusbMode.getAbsolutePath());
+            if (!m.isEmpty() && !"peripheral".equals(m)) return false;
+        }
+        return true;
+    }
+
+    private boolean waitForUdcNodeReady(long timeoutMs) {
+        if (timeoutMs <= 1L) {
+            return isUdcPeripheralReadyNow();
+        }
+        long dl = SystemClock.elapsedRealtime() + timeoutMs;
+        while (SystemClock.elapsedRealtime() < dl) {
+            if (isUdcPeripheralReadyNow()) {
+                sleepQuiet(150L);
+                return true;
+            }
+            sleepQuiet(60L);
+        }
+        return isUdcPeripheralReadyNow();
+    }
+
+    /**
+     * Ensures the phone is in USB Device / Peripheral role AND /sys/class/udc/* exists
+     * BEFORE freezing Gadget HAL & binding UDC (prevents bindUdcWithRetry failing with
+     * ENODEV/UDC='' when an iPad/tablet previously flipped us to Host!).
+     * Must ONLY be called BEFORE freezeGadgetHal() and while holding mUsbLock.
+     */
+    private void ensureDeviceRoleBeforeUdcBind(String reason) {
+        boolean udcMissing = !waitForUdcNodeReady(1L);
+        if (!isTypeCFlippedToHost() && !udcMissing) {
+            return;
+        }
+        log("Pre-bind Type-C guard (" + reason + "): phone is Host or UDC absent; reclaiming Device role via UCSI...");
+        if (requestCleanTypeCDeviceRole(reason)) {
+            waitForUdcNodeReady(1400L);
+            mForceRecreateKernelNet = true;
+        }
+    }
+
+    private boolean isTypeCPartnerConnected() {
+        return new File(TYPEC_PORT0_DIR + "/port0-partner").exists();
+    }
+
+    /**
+     * Serialized, UCSI-safe Type-C Device role negotiation.
+     * NEVER calls UsbPort.setRoles() and sysfs data_role concurrently (collides in ucsi_glink!)
+     * and NEVER touches Qualcomm a600000.ssusb/mode (crashes ADSP GLINK!).
+     */
+    private boolean requestCleanTypeCDeviceRole(String reason) {
+        if (!isTypeCPartnerConnected()) {
+            log("Type-C guard (" + reason + "): no USB-C partner attached; policy saved for next attach");
+            return false;
+        }
+        File drFile = new File(TYPEC_PORT0_DIR + "/data_role");
+        File prFile = new File(TYPEC_PORT0_DIR + "/power_role");
+        if (drFile.exists()) {
+            // If currently power=[source], switch power_role -> sink FIRST and let PD settle (~700ms)
+            // before sending DR_Swap (verified clean on Xiaomi 17 Pro Max ucsi_glink + iPadOS!).
+            String curPr = readTrim(prFile.getAbsolutePath());
+            if (prFile.exists() && curPr.contains("[source]")) {
+                writeSilent(prFile.getAbsolutePath(), "sink");
+                long prDl = SystemClock.elapsedRealtime() + 900L;
+                while (SystemClock.elapsedRealtime() < prDl) {
+                    if (readTrim(prFile.getAbsolutePath()).contains("[sink]")) break;
+                    sleepQuiet(80L);
+                }
+                sleepQuiet(200L);
+            }
+            // Stage 1: Clean UCSI DR_Swap -> device (serialized, single command!)
+            if (!readTrim(drFile.getAbsolutePath()).contains("[device]")) {
+                writeSilent(drFile.getAbsolutePath(), "device");
+            }
+            if (waitForTypeCDeviceRole(1400L)) {
+                return true;
+            }
+            // Stage 2: Pure UCSI PR_Swap bounce (sink -> source -> sink -> device)
+            // Verified on Xiaomi 17 Pro Max + iPadOS: resets a stalled peer PD state machine
+            // cleanly without ever touching Qualcomm ssusb/mode or crashing ADSP GLINK.
+            if (prFile.exists() && readTrim(prFile.getAbsolutePath()).contains("[sink]")) {
+                writeSilent(prFile.getAbsolutePath(), "source");
+                sleepQuiet(900L);
+                if (readTrim(drFile.getAbsolutePath()).contains("[device]")) {
+                    writeSilent(prFile.getAbsolutePath(), "sink");
+                    sleepQuiet(700L);
+                    if (waitForTypeCDeviceRole(1000L)) {
+                        return true;
+                    }
+                } else {
+                    writeSilent(prFile.getAbsolutePath(), "sink");
+                    sleepQuiet(800L);
+                }
+            }
+            writeSilent(drFile.getAbsolutePath(), "device");
+            if (waitForTypeCDeviceRole(1400L)) {
+                return true;
+            }
+        } else {
+            // Fallback for platforms without writable /sys/class/typec/port0/data_role
+            tryUsbPortSetRoles(2 /* POWER_ROLE_SINK */, 2 /* DATA_ROLE_DEVICE */);
+            if (waitForTypeCDeviceRole(1400L)) {
+                return true;
+            }
+        }
+        return readTrim(TYPEC_PORT0_DIR + "/data_role").contains("[device]");
+    }
+
+    private void restoreTypeCRoleDefaults() {
+        try {
+            if (mTypeCPortTypeLockedSink) {
+                writeSilent("/sys/class/typec/port0/port_type", "dual");
+                mTypeCPortTypeLockedSink = false;
+                log("Type-C guard: restored port_type=dual");
+            }
+            if (mSavedTypeCPreferredRole != null) {
+                writeSilent("/sys/class/typec/port0/preferred_role", mSavedTypeCPreferredRole);
+                log("Type-C guard: restored preferred_role=" + mSavedTypeCPreferredRole);
+                mSavedTypeCPreferredRole = null;
+            }
+            mHostFlipTicks = 0;
+            mHostRecoveryAttempts = 0;
+            mConsecutiveRecoveries = 0;
+            mHostFlipPendingGadgetRestore = false;
+        } catch (Throwable t) {
+            log("restoreTypeCRoleDefaults note: " + t);
+        }
+    }
+
+    private static String extractActiveBracketToken(String s) {
+        int a = s.indexOf('[');
+        int b = s.indexOf(']', a + 1);
+        if (a >= 0 && b > a + 1) {
+            return s.substring(a + 1, b).trim();
+        }
+        return s.trim();
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean isTypeCFlippedToHost() {
+        String dataRole = readTrim("/sys/class/typec/port0/data_role");
+        // Authoritative kernel sysfs check: if kernel says [device], NEVER fall through to
+        // stale Binder-cached UsbManager.getPorts() (prevents false Host-flip thrashing!).
+        if (!dataRole.isEmpty()) {
+            if (dataRole.contains("[device]")) {
+                return false;
+            }
+            if (dataRole.contains("[host]")) {
+                return new File("/sys/class/typec/port0/port0-partner").exists();
+            }
+        }
+        try {
+            UsbManager um = mContext.getSystemService(UsbManager.class);
+            if (um != null) {
+                Method getPorts = UsbManager.class.getMethod("getPorts");
+                List<Object> ports = (List<Object>) getPorts.invoke(um);
+                if (ports != null) {
+                    for (Object p : ports) {
+                        Object st = p.getClass().getMethod("getStatus").invoke(p);
+                        if (st != null) {
+                            boolean conn = (Boolean) st.getClass().getMethod("isConnected").invoke(st);
+                            int role = (Integer) st.getClass().getMethod("getCurrentDataRole").invoke(st);
+                            if (conn && role == 1 /* DATA_ROLE_HOST */) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean tryUsbPortSetRoles(int desiredPowerRole, int desiredDataRole) {
+        try {
+            UsbManager um = mContext.getSystemService(UsbManager.class);
+            if (um == null) return false;
+            Method getPorts = UsbManager.class.getMethod("getPorts");
+            List<Object> ports = (List<Object>) getPorts.invoke(um);
+            if (ports == null || ports.isEmpty()) return false;
+            for (Object p : ports) {
+                Object st = p.getClass().getMethod("getStatus").invoke(p);
+                if (st == null) continue;
+                int pwr = desiredPowerRole;
+                if (pwr <= 0) {
+                    pwr = (Integer) st.getClass().getMethod("getCurrentPowerRole").invoke(st);
+                    if (pwr <= 0) pwr = 2; // POWER_ROLE_SINK
+                }
+                Method setRoles = p.getClass().getMethod("setRoles", int.class, int.class);
+                setRoles.invoke(p, pwr, desiredDataRole);
+                return true;
+            }
+        } catch (Throwable t) {
+            log("tryUsbPortSetRoles(" + desiredPowerRole + "," + desiredDataRole + ") note: " + t);
+        }
+        return false;
+    }
+
+    private boolean waitForTypeCDeviceRole(long timeoutMs) {
+        long dl = SystemClock.elapsedRealtime() + timeoutMs;
+        while (SystemClock.elapsedRealtime() < dl) {
+            String dr = readTrim("/sys/class/typec/port0/data_role");
+            if (dr.contains("[device]")) {
+                return true;
+            }
+            sleepQuiet(80L);
+        }
+        return readTrim("/sys/class/typec/port0/data_role").contains("[device]");
+    }
+
+    private boolean forceTypeCBackToDeviceRole(String reason, boolean manual) {
+        synchronized (mUsbLock) {
+            if (!manual && (!isGhostPortDeviceRoleWanted() || !isTypeCFlippedToHost())) {
+                return true;
+            }
+            mHostRecoveryAttempts++;
+            mConsecutiveRecoveries++;
+            int attempt = mHostRecoveryAttempts;
+            String beforeDr = readTrim("/sys/class/typec/port0/data_role");
+            String beforePr = readTrim("/sys/class/typec/port0/power_role");
+            log("Type-C guard (" + reason + ", attempt=" + attempt + "): phone is Host [data=" + beforeDr
+                    + ", power=" + beforePr + "]; reclaiming Device role cleanly via UCSI...");
+
+            // CRITICAL CVE-2026-43421 Guard: if kernel f_ncm/f_rndis was bound to the destroyed gadget.0,
+            // unregister its netdev (unlink + rmdir ncm.gp0/rndis.gp0) IMMEDIATELY before anything polls
+            // RTM_GETLINK on a dangling usb0->dev.parent!
+            if (new File(GP_NCM_FUNC_DIR).isDirectory() || new File(GP_RNDIS_FUNC_DIR).isDirectory()) {
+                stopSelfNetEngine(false, false);
+                unbindUdcAndSettle();
+                clearConfigFunctionLinks();
+                destroyUnusedKernelNetFunctionsLocked();
+                mForceRecreateKernelNet = true;
+            }
+
+            lockTypeCDevicePreference();
+            boolean reclaimed = requestCleanTypeCDeviceRole(reason);
+            if (!reclaimed && new File(TYPEC_PORT0_DIR + "/port_type").canWrite()) {
+                lockTypeCPortTypeSinkHard("stage2_port_type_sink");
+                reclaimed = waitForTypeCDeviceRole(1200L);
+            }
+            if (reclaimed) {
+                boolean udcReady = waitForUdcNodeReady(1400L);
+                log("Type-C guard: reclaimed [device] (udcReady=" + udcReady + "); re-binding active gadget...");
+                rebindActiveUdcImmediately("ucsi_reclaimed");
+                return true;
+            }
+            log("Type-C guard: awaiting peer Host enumeration (data="
+                    + readTrim(TYPEC_PORT0_DIR + "/data_role") + ", power="
+                    + readTrim(TYPEC_PORT0_DIR + "/power_role") + ")");
+            return false;
+        }
+    }
+
+    /**
+     * Safely switches the phone into USB Host (Master / OTG) role.
+     * CRITICAL: Tears down any active virtual drive / HID / kernel NCM (rmdir ncm.gp0 -> unregister usb0)
+     * BEFORE asking UCSI to switch to Host so Qualcomm dwc3-msm gadget.0 teardown can NEVER trigger
+     * Linux 6.12 CVE-2026-43421 kernel panic!
+     */
+    private boolean forceTypeCToHostRole(String reason, boolean powerSource) {
+        synchronized (mUsbLock) {
+            mTransitioning = true;
+            try {
+                mManualTypeCRole = "host";
+                mHostFlipTicks = 0;
+                mConsecutiveRecoveries = 0;
+                mHostFlipPendingGadgetRestore = false;
+                log("Type-C manual switch (" + reason + "): switching to Host role (powerSource=" + powerSource + ")...");
+
+                if (mVirtualDriveActive || mHidActive || mCompositeCustomActive || !"none".equals(mNetMode)
+                        || new File(GP_NCM_FUNC_DIR).isDirectory() || new File(GP_RNDIS_FUNC_DIR).isDirectory()) {
+                    mHid.closeAllStreams();
+                    stopFfsStorageEngine(false);
+                    stopFfsHidEngine(false);
+                    stopSelfNetEngine(false, false);
+                    unbindUdcAndSettle();
+                    clearConfigFunctionLinks();
+                    deletePathSilent(OS_DESC_LINK);
+                    stopFfsStorageEngine(true);
+                    stopFfsHidEngine(true);
+                    stopSelfNetEngine(true, true);
+                    destroyUnusedKernelNetFunctionsLocked();
+                    clearAllLuns();
+                    restoreStockDescriptorsOnly();
+                    mActiveLuns = new ArrayList<>();
+                    mVirtualDriveActive = false;
+                    mHidActive = false;
+                    mHidMode = "none";
+                    mHidComposite = false;
+                    mNetMode = "none";
+                    sActiveNetMode = "none";
+                    mDesiredNetOnReplug = "none";
+                    mCompositeCustomActive = false;
+                    mMtpEnabled = false;
+                    resumeGadgetHal();
+                }
+
+                if (mTypeCPortTypeLockedSink) {
+                    writeSilent(TYPEC_PORT0_DIR + "/port_type", "dual");
+                    mTypeCPortTypeLockedSink = false;
+                }
+                if (mSavedTypeCPreferredRole != null) {
+                    writeSilent(TYPEC_PORT0_DIR + "/preferred_role", mSavedTypeCPreferredRole);
+                    mSavedTypeCPreferredRole = null;
+                }
+
+                if (!isTypeCPartnerConnected()) {
+                    log("Type-C manual switch (" + reason + "): no USB-C partner attached; Host policy armed");
+                    return false;
+                }
+                File drFile = new File(TYPEC_PORT0_DIR + "/data_role");
+                File prFile = new File(TYPEC_PORT0_DIR + "/power_role");
+                if (drFile.exists()) {
+                    if (powerSource && prFile.exists() && !readTrim(prFile.getAbsolutePath()).contains("[source]")) {
+                        writeSilent(prFile.getAbsolutePath(), "source");
+                        sleepQuiet(700L);
+                    }
+                    if (!readTrim(drFile.getAbsolutePath()).contains("[host]")) {
+                        writeSilent(drFile.getAbsolutePath(), "host");
+                    }
+                    long dl = SystemClock.elapsedRealtime() + 1400L;
+                    while (SystemClock.elapsedRealtime() < dl) {
+                        if (readTrim(drFile.getAbsolutePath()).contains("[host]")) {
+                            log("Type-C manual switch: now Host [data=" + readTrim(drFile.getAbsolutePath())
+                                    + ", power=" + readTrim(prFile.getAbsolutePath()) + "]");
+                            return true;
+                        }
+                        sleepQuiet(80L);
+                    }
+                    // If peer rejected plain DR_Swap while Sink, bounce power_role -> source -> host
+                    if (prFile.exists() && readTrim(prFile.getAbsolutePath()).contains("[sink]")) {
+                        writeSilent(prFile.getAbsolutePath(), "source");
+                        sleepQuiet(800L);
+                        writeSilent(drFile.getAbsolutePath(), "host");
+                        long dl2 = SystemClock.elapsedRealtime() + 1200L;
+                        while (SystemClock.elapsedRealtime() < dl2) {
+                            if (readTrim(drFile.getAbsolutePath()).contains("[host]")) {
+                                log("Type-C manual switch: now Host after PR_Swap [data=" + readTrim(drFile.getAbsolutePath())
+                                        + ", power=" + readTrim(prFile.getAbsolutePath()) + "]");
+                                return true;
+                            }
+                            sleepQuiet(80L);
+                        }
+                    }
+                } else {
+                    tryUsbPortSetRoles(powerSource ? 1 : 0, 1 /* DATA_ROLE_HOST */);
+                    sleepQuiet(800L);
+                }
+                return readTrim(TYPEC_PORT0_DIR + "/data_role").contains("[host]");
+            } finally {
+                mTransitioning = false;
+            }
+        }
+    }
+
+    private boolean setTypeCPowerRole(String targetPower, String reason) {
+        synchronized (mUsbLock) {
+            if (!isTypeCPartnerConnected()) {
+                log("Type-C power switch (" + reason + "): no USB-C partner attached");
+                return false;
+            }
+            boolean wantSource = "source".equalsIgnoreCase(targetPower);
+            String token = wantSource ? "source" : "sink";
+            String bracket = "[" + token + "]";
+            log("Type-C power switch (" + reason + "): requesting power_role=" + token);
+            File prFile = new File(TYPEC_PORT0_DIR + "/power_role");
+            if (prFile.exists()) {
+                if (!readTrim(prFile.getAbsolutePath()).contains(bracket)) {
+                    writeSilent(prFile.getAbsolutePath(), token);
+                }
+                long dl = SystemClock.elapsedRealtime() + 1300L;
+                while (SystemClock.elapsedRealtime() < dl) {
+                    if (readTrim(prFile.getAbsolutePath()).contains(bracket)) {
+                        log("Type-C power switch: confirmed " + readTrim(prFile.getAbsolutePath()));
+                        return true;
+                    }
+                    sleepQuiet(80L);
+                }
+                return readTrim(prFile.getAbsolutePath()).contains(bracket);
+            }
+            boolean ok = tryUsbPortSetRoles(wantSource ? 1 : 2, 0);
+            sleepQuiet(600L);
+            return ok;
+        }
+    }
+
+    /**
+     * Ultra-fast UDC re-bind right after DR_Swap returns to [device] so iPadOS immediately
+     * sees USB D+ pull-up and enumerates our active Gadget. Must be called under mUsbLock.
+     */
+    private void rebindActiveUdcImmediately(String reason) {
+        if (!isGhostPortDeviceRoleWanted()) return;
+        try {
+            String ctrl = getUsbController();
+            boolean needNetRecreate = mForceRecreateKernelNet && !"none".equals(mNetMode);
+            if (!needNetRecreate && !ctrl.isEmpty() && isUdcEmpty() && !listConfigFunctionTargets().isEmpty()) {
+                bindUdcWithRetry(ctrl, 600L);
+                String bound = readTrim(GADGET_DIR + "/UDC");
+                log("Type-C fast UDC re-bind (" + reason + "): UDC=" + bound);
+                if (!bound.isEmpty()) {
+                    boolean netDead = !"none".equals(mNetMode) && (mFfsNetProc == null || !mFfsNetProc.isAlive());
+                    boolean stgDead = mVirtualDriveActive && "ghostport_go".equals(mActiveEngine)
+                            && (mFfsStorageProc == null || !mFfsStorageProc.isAlive());
+                    if (!netDead && !stgDead) {
+                        mHostFlipPendingGadgetRestore = false;
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("rebindActiveUdcImmediately note: " + t);
+        }
+        mHostFlipPendingGadgetRestore = true;
+        recoverActiveGhostPortAfterRoleRestore();
+    }
+
+    private void recoverActiveGhostPortAfterRoleRestore() {
+        synchronized (mUsbLock) {
+            if (mTransitioning || !isGhostPortDeviceRoleWanted()) return;
+            if (isTypeCFlippedToHost()) return;
+            mHostFlipPendingGadgetRestore = false;
+            if (!waitForUdcNodeReady(1200L)) {
+                log("recoverActiveGhostPortAfterRoleRestore: UDC not ready yet; deferring");
+                return;
+            }
+            log("Recovering active GhostPort peripheral after Type-C role/UDC restore [net=" + mNetMode
+                    + ", storage=" + mActiveLuns.size() + ", hid=" + mHidMode + "]");
+            try {
+                if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive && "none".equals(mNetMode)) {
+                    // Manual Guest lock while idle: recover clean stock USB gadget (ADB/MTP) if UDC is empty
+                    if (isUdcEmpty()) {
+                        recoverBrokenAndroidGadgetIfNeeded("manual_guest_role_restore");
+                    }
+                } else if (mVirtualDriveActive && !mCompositeCustomActive && "none".equals(mNetMode) && !mActiveLuns.isEmpty()) {
+                    mountLunsInternal(new ArrayList<>(mActiveLuns), mMountStrategy, mManagedByRpc,
+                            mRequestedEngine, mUsbSpeed, mHidActive);
+                } else {
+                    applyCompositeGadgetLockedInternal(
+                            mVirtualDriveActive ? new ArrayList<>(mActiveLuns) : Collections.emptyList(),
+                            mManagedByRpc, mRequestedEngine, mUsbSpeed,
+                            mHidActive ? mHidMode : "none", mNetMode,
+                            mAdbEnabled || isAdbLinkedInConfig(), mMtpEnabled, false);
+                }
+            } catch (Throwable t) {
+                log("recoverActiveGhostPortAfterRoleRestore error: " + t);
+            }
+        }
+    }
 
     private void freezeGadgetHal() { sendSignalToHal(true); }
 
@@ -5009,6 +5954,11 @@ public final class UsbCtl {
         m.put("kernel_state", readTrim("/sys/class/android_usb/android0/state"));
         m.put("data_role", readTrim("/sys/class/typec/port0/data_role"));
         m.put("power_role", readTrim("/sys/class/typec/port0/power_role"));
+        m.put("typec_port_type", readTrim("/sys/class/typec/port0/port_type"));
+        m.put("typec_preferred_role", readTrim("/sys/class/typec/port0/preferred_role"));
+        m.put("typec_guard_locked_sink", mTypeCPortTypeLockedSink);
+        m.put("typec_manual_role", mManualTypeCRole);
+        m.put("typec_partner_connected", isTypeCPartnerConnected());
         m.put("vbus_online", "1".equals(readTrim("/sys/class/power_supply/usb/online")));
         m.put("vbus_present", "1".equals(readTrim("/sys/class/power_supply/usb/present")));
         m.put("usb_funcs", funcsToName(funcs));
@@ -5043,6 +5993,7 @@ public final class UsbCtl {
         m.put("hid_mode", effectiveHidMode);
         m.put("hid_composite", mHidComposite);
         m.put("hid_stream_port", hidStreamPort);
+        m.put("gesture_guard_active", mGestureGuardActive);
         m.put("hid_kbd_dev", hidLinked ? mHid.getKbdDevPath() : "");
         m.put("hid_mouse_dev", (hidLinked && "mouse".equals(effectiveHidMode)) ? mHid.getMouseDevPath() : "");
         m.put("net_mode", effNetMode);
@@ -5082,6 +6033,7 @@ public final class UsbCtl {
         m.put("battery_status", readTrim("/sys/class/power_supply/battery/status"));
         m.put("battery_pct", readTrim("/sys/class/power_supply/battery/capacity"));
         m.put("daemon_pid", getMyPid());
+        m.put("in_global_mnt_ns", isInGlobalMountNamespace());
         m.put("system_server_pid", findSinglePidByName("system_server"));
         m.put("sys_usb_state", SystemProperties.get("sys.usb.state", ""));
         m.put("sys_usb_config", SystemProperties.get("sys.usb.config", ""));
@@ -5095,7 +6047,9 @@ public final class UsbCtl {
         System.out.println("UDC              : [" + JsonUtil.str(m, "udc", "") + "]");
         System.out.println("Kernel USB State : " + JsonUtil.str(m, "kernel_state", ""));
         System.out.println("Type-C Role      : data=" + JsonUtil.str(m, "data_role", "")
-                + " | power=" + JsonUtil.str(m, "power_role", ""));
+                + " | power=" + JsonUtil.str(m, "power_role", "")
+                + " | policy=" + JsonUtil.str(m, "typec_manual_role", "auto")
+                + (JsonUtil.bool(m, "typec_guard_locked_sink", false) ? " [LOCKED_SINK]" : ""));
         System.out.println("VBUS             : online=" + (JsonUtil.bool(m, "vbus_online", false) ? 1 : 0)
                 + " present=" + (JsonUtil.bool(m, "vbus_present", false) ? 1 : 0));
         System.out.println("UsbManager Funcs : " + JsonUtil.str(m, "usb_funcs", ""));
@@ -5186,6 +6140,28 @@ public final class UsbCtl {
                 else printStatusFormatted(m);
                 return 0;
             }
+            case "role": {
+                String targetRole = args.length >= 2 ? args[1].trim().toLowerCase(Locale.ROOT) : "device";
+                if ("dual".equals(targetRole) || "auto".equals(targetRole) || "restore".equals(targetRole)) {
+                    mManualTypeCRole = "auto";
+                    restoreTypeCRoleDefaults();
+                } else if ("host".equals(targetRole) || "otg".equals(targetRole) || "host_source".equals(targetRole)) {
+                    forceTypeCToHostRole("cli_direct_host", "host_source".equals(targetRole));
+                } else if ("power-sink".equals(targetRole) || "power_sink".equals(targetRole)) {
+                    setTypeCPowerRole("sink", "cli_power_sink");
+                } else if ("power-source".equals(targetRole) || "power_source".equals(targetRole)) {
+                    setTypeCPowerRole("source", "cli_power_source");
+                } else if ("sink".equals(targetRole) || "lock".equals(targetRole)) {
+                    mManualTypeCRole = "device";
+                    lockTypeCPortTypeSinkHard("cli_direct_sink");
+                    forceTypeCBackToDeviceRole("cli_direct_sink", true);
+                } else {
+                    mManualTypeCRole = "device";
+                    forceTypeCBackToDeviceRole("cli_direct_device", true);
+                }
+                printStatusFormatted(buildStatusMap());
+                return 0;
+            }
             case "popup":
                 launchUsbChooserActivity();
                 System.out.println("Launched HyperOS USB options dialog.");
@@ -5239,7 +6215,7 @@ public final class UsbCtl {
                 String driveMode = "mount-dir".equals(cmd) ? "dir_exfat" : "auto";
                 Boolean roOverride = null;
                 String strategy = "auto";
-                String usbSpeed = "hs";
+                String usbSpeed = null;
                 String engine = "auto";
                 boolean append = false;
                 String netMode = null;
@@ -5274,6 +6250,9 @@ public final class UsbCtl {
                     else if ("--ptp".equals(a)) { hidFlag = "ptp"; strategy = "composite"; }
                     else if ("--mouse".equals(a)) { hidFlag = "mouse"; strategy = "composite"; }
                 }
+                if (usbSpeed == null) {
+                    usbSpeed = "pure_bios".equals(strategy) ? "hs" : "ss";
+                }
                 Map<String, Object> req = new LinkedHashMap<>();
                 req.put("path", path);
                 req.put("lun", lun);
@@ -5299,7 +6278,7 @@ public final class UsbCtl {
                     reply = JsonUtil.request("POST", base + "/api/ventoy/install", token, JsonUtil.stringify(req), 180000);
                 } else if ("mount".equals(sub) && args.length >= 3) {
                     String dirPath = args[2];
-                    String usbSpeed = "hs";
+                    String usbSpeed = null;
                     String strategy = "auto";
                     boolean ro = true;
                     String netMode = null;
@@ -5308,6 +6287,7 @@ public final class UsbCtl {
                     for (int i = 3; i < args.length; i++) {
                         String a = args[i];
                         if ("--usb3".equals(a) || "--ss".equals(a)) usbSpeed = "ss";
+                        else if ("--usb2".equals(a) || "--hs".equals(a)) usbSpeed = "hs";
                         else if ("--composite".equals(a)) strategy = "composite";
                         else if ("--pure".equals(a) || "--pure-bios".equals(a)) strategy = "pure_bios";
                         else if ("--rw".equals(a)) ro = false;
@@ -5317,6 +6297,9 @@ public final class UsbCtl {
                         else if ("--adb".equals(a)) { adbFlag = true; strategy = "composite"; }
                         else if ("--ptp".equals(a)) { hidFlag = "ptp"; strategy = "composite"; }
                         else if ("--mouse".equals(a)) { hidFlag = "mouse"; strategy = "composite"; }
+                    }
+                    if (usbSpeed == null) {
+                        usbSpeed = "pure_bios".equals(strategy) ? "hs" : "ss";
                     }
                     Map<String, Object> req = new LinkedHashMap<>();
                     req.put("path", dirPath);
@@ -5435,6 +6418,19 @@ public final class UsbCtl {
                     req.put("suspend", suspend);
                     reply = JsonUtil.request("POST", base + "/api/charge", token, JsonUtil.stringify(req), 8000);
                 }
+                break;
+            }
+            case "role": {
+                String targetRole = args.length >= 2 ? args[1].trim().toLowerCase(Locale.ROOT) : "device";
+                Map<String, Object> req = new LinkedHashMap<>();
+                if ("power-sink".equals(targetRole) || "power_sink".equals(targetRole)) {
+                    req.put("power_role", "sink");
+                } else if ("power-source".equals(targetRole) || "power_source".equals(targetRole)) {
+                    req.put("power_role", "source");
+                } else {
+                    req.put("role", targetRole);
+                }
+                reply = JsonUtil.request("POST", base + "/api/role", token, JsonUtil.stringify(req), 14000);
                 break;
             }
             case "popup":

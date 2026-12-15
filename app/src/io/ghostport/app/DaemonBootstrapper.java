@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
  * cgroup-escape supervisor, syncs Termux CLI wrappers, and waits for v1.0.0 RPC readiness.
  */
 public final class DaemonBootstrapper {
-    public static final String EXPECTED_VERSION = "1.3.0";
+    public static final String EXPECTED_VERSION = "1.3.1";
     private static final Object LOCK = new Object();
 
     private static final String[] SU_CANDIDATES = new String[]{
@@ -50,10 +50,12 @@ public final class DaemonBootstrapper {
 
     public static Result ensureRunning(Context context, DaemonClient client, boolean forceRestart) {
         synchronized (LOCK) {
-            // Fast path: daemon already running at current version -> zero su calls
+            // Fast path: daemon already running at current version in PID 1 global mount namespace -> zero su calls
             if (!forceRestart) {
                 DaemonClient.ApiResult st = client.getStatus();
-                if (st.ok && st.json != null && EXPECTED_VERSION.equals(st.json.optString("version", ""))) {
+                if (st.ok && st.json != null
+                        && EXPECTED_VERSION.equals(st.json.optString("version", ""))
+                        && st.json.optBoolean("in_global_mnt_ns", false)) {
                     return new Result(true, false, false, "");
                 }
             }
@@ -134,7 +136,17 @@ public final class DaemonBootstrapper {
 
     private static String buildSupervisorScript() {
         return "#!/system/bin/sh\n"
-                + "# GhostPort v" + EXPECTED_VERSION + " Standalone Supervisor (HyperOS 3 Anti-Freeze Cgroup Escape)\n"
+                + "# GhostPort v" + EXPECTED_VERSION + " Standalone Supervisor (Global Mount NS + HyperOS 3 Cgroup Escape)\n"
+                + "if [ -x /system/bin/nsenter ] && [ -e /proc/1/ns/mnt ] && [ -e /proc/self/ns/mnt ]; then\n"
+                + "  SELF_MNT=\"$(readlink /proc/self/ns/mnt 2>/dev/null || true)\"\n"
+                + "  INIT_MNT=\"$(readlink /proc/1/ns/mnt 2>/dev/null || true)\"\n"
+                + "  if [ -n \"$SELF_MNT\" ] && [ -n \"$INIT_MNT\" ] && [ \"$SELF_MNT\" != \"$INIT_MNT\" ]; then\n"
+                + "    if /system/bin/nsenter -t 1 -m -- true 2>/dev/null; then\n"
+                + "      exec /system/bin/nsenter -t 1 -m -- /system/bin/sh \"$0\" \"$@\"\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "fi\n"
+                + "\n"
                 + "BASE=\"/data/adb/ghostport\"\n"
                 + "DEX=\"$BASE/ghostport-ctl.dex\"\n"
                 + "LOG=\"$BASE/ghostport.log\"\n"
@@ -198,6 +210,9 @@ public final class DaemonBootstrapper {
                 + "for p in $(pidof fixdd_usbctl usbdeck_ctl usbdeck-dvd ghostport_ctl ghostport-engine 2>/dev/null); do\n"
                 + "  kill -9 \"$p\" 2>/dev/null || true\n"
                 + "done\n"
+                + "for p in $(ps -ef | grep -E 'UsbCtl daemon' | grep -v grep | awk '{print $2}'); do\n"
+                + "  kill -9 \"$p\" 2>/dev/null || true\n"
+                + "done\n"
                 + "sleep 0.35\n"
                 + "\n"
                 + "# Install bundled GhostPort v" + EXPECTED_VERSION + " runtime binaries\n"
@@ -215,14 +230,22 @@ public final class DaemonBootstrapper {
                 + "  chmod 755 /data/data/com.termux/files/usr/bin/usb-mode 2>/dev/null || true\n"
                 + "fi\n"
                 + "\n"
-                + "# Launch supervisor completely detached from App process group & cgroup\n"
-                + "nohup setsid /system/bin/sh \"$BASE/supervisor.sh\" >/dev/null 2>&1 </dev/null &\n"
+                + "# Launch supervisor in PID 1 global mount namespace, detached from App process group & cgroup\n"
+                + "if [ -x /system/bin/nsenter ] && /system/bin/nsenter -t 1 -m -- true 2>/dev/null; then\n"
+                + "  nohup setsid /system/bin/nsenter -t 1 -m -- /system/bin/sh \"$BASE/supervisor.sh\" >/dev/null 2>&1 </dev/null &\n"
+                + "else\n"
+                + "  nohup setsid /system/bin/sh \"$BASE/supervisor.sh\" >/dev/null 2>&1 </dev/null &\n"
+                + "fi\n"
                 + "exit 0\n";
     }
 
     private static String findWorkingSu() {
         for (String cand : SU_CANDIDATES) {
-            SuOut r = runSuScript(cand, "id -u\n", 3000L);
+            SuOut mm = runSuScript(new String[]{cand, "-mm"}, "id -u\n", 3000L);
+            if (mm.ok && "0".equals(mm.output.trim())) {
+                return cand + " -mm";
+            }
+            SuOut r = runSuScript(new String[]{cand}, "id -u\n", 3000L);
             if (r.ok && "0".equals(r.output.trim())) {
                 return cand;
             }
@@ -241,10 +264,17 @@ public final class DaemonBootstrapper {
         }
     }
 
-    private static SuOut runSuScript(String suBin, String script, long timeoutMs) {
+    private static SuOut runSuScript(String suSpec, String script, long timeoutMs) {
+        String[] cmd = suSpec.endsWith(" -mm")
+                ? new String[]{suSpec.substring(0, suSpec.length() - 4), "-mm"}
+                : new String[]{suSpec};
+        return runSuScript(cmd, script, timeoutMs);
+    }
+
+    private static SuOut runSuScript(String[] suCmd, String script, long timeoutMs) {
         Process p = null;
         try {
-            ProcessBuilder pb = new ProcessBuilder(suBin);
+            ProcessBuilder pb = new ProcessBuilder(suCmd);
             pb.redirectErrorStream(true);
             p = pb.start();
             try (OutputStream os = p.getOutputStream()) {

@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -15,11 +16,13 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.LocaleList;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
@@ -45,6 +48,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -161,6 +165,8 @@ public final class MainActivity extends Activity {
     private String mLastRenderedHidMode = "";
     private int mHeldMouseButtons = 0;
     private int mActiveFingers = 0;
+    private volatile boolean mGestureGuardEngaged = false;
+    private Runnable mCancelActivePadInteraction = null;
 
     // Header & persistent views
     private TextView mStatusPill;
@@ -188,6 +194,18 @@ public final class MainActivity extends Activity {
             if (!mResumed || mCurrentTab != 1 || mHzBadge == null) return;
             updateTelemetryBadge();
             mUi.postDelayed(this, 100L);
+        }
+    };
+
+    private final Runnable mGestureGuardLeaseTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!shouldEngageTouchpadGestureGuard()) {
+                syncTouchpadGestureGuard();
+                return;
+            }
+            sendGestureGuardRpc(true);
+            mUi.postDelayed(this, 4000L);
         }
     };
 
@@ -313,6 +331,7 @@ public final class MainActivity extends Activity {
             mUi.postDelayed(mAutoRefresh, 2800L);
         }
         restartTelemetryLoopIfNeeded();
+        syncTouchpadGestureGuard();
     }
 
     @Override
@@ -321,6 +340,8 @@ public final class MainActivity extends Activity {
         mResumed = false;
         mUi.removeCallbacks(mAutoRefresh);
         mUi.removeCallbacks(mTelemetryTick);
+        cancelActivePadInteraction();
+        syncTouchpadGestureGuard();
         if (mHeldMouseButtons != 0 || mActiveFingers > 0) {
             mHeldMouseButtons = 0;
             mActiveFingers = 0;
@@ -331,11 +352,30 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        mResumed = false;
+        syncTouchpadGestureGuard();
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
+        mResumed = false;
+        cancelActivePadInteraction();
         mUi.removeCallbacks(mAutoRefresh);
         mUi.removeCallbacks(mTelemetryTick);
         mUi.removeCallbacks(mDispatchModeTarget);
+        mUi.removeCallbacks(mGestureGuardLeaseTick);
+        if (mGestureGuardEngaged && !mDemoMode) {
+            mGestureGuardEngaged = false;
+            final DaemonClient client = mClient;
+            if (client != null) {
+                Thread t = new Thread(() -> client.setTouchpadGestureGuard(false), "GestureGuardRelease");
+                t.setDaemon(true);
+                t.start();
+            }
+        }
         if (mActiveToast != null) {
             try { mActiveToast.cancel(); } catch (Throwable ignored) {}
             mActiveToast = null;
@@ -344,6 +384,49 @@ public final class MainActivity extends Activity {
         mExec.shutdownNow();
         mModeExec.shutdownNow();
         mHidExec.shutdownNow();
+    }
+
+    private boolean shouldEngageTouchpadGestureGuard() {
+        return !mDemoMode && mResumed && mCurrentTab == 1 && mLastStatus.optBoolean("hid_active", false);
+    }
+
+    private void syncTouchpadGestureGuard() {
+        boolean want = shouldEngageTouchpadGestureGuard();
+        if (want) {
+            if (!mGestureGuardEngaged) {
+                mGestureGuardEngaged = true;
+                sendGestureGuardRpc(true);
+            }
+            mUi.removeCallbacks(mGestureGuardLeaseTick);
+            mUi.postDelayed(mGestureGuardLeaseTick, 4000L);
+        } else {
+            mUi.removeCallbacks(mGestureGuardLeaseTick);
+            if (mGestureGuardEngaged) {
+                mGestureGuardEngaged = false;
+                sendGestureGuardRpc(false);
+            }
+        }
+    }
+
+    private void sendGestureGuardRpc(boolean block) {
+        if (mDemoMode || mClient == null) return;
+        try {
+            if (!mHidExec.isShutdown()) {
+                mHidExec.execute(() -> mClient.setTouchpadGestureGuard(block));
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        Thread t = new Thread(() -> mClient.setTouchpadGestureGuard(block), "GestureGuardFallback");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void cancelActivePadInteraction() {
+        Runnable r = mCancelActivePadInteraction;
+        if (r != null) {
+            try { r.run(); } catch (Throwable ignored) {}
+        }
     }
 
     private void requestMaxRefreshRate() {
@@ -458,8 +541,10 @@ public final class MainActivity extends Activity {
             st.put("os_desc_use", "1");
             st.put("os_desc_linked", true);
             st.put("hal_state", "running");
-            st.put("data_role", "device");
-            st.put("power_role", "sink");
+            st.put("data_role", "host [device]");
+            st.put("power_role", "source [sink]");
+            st.put("typec_manual_role", "auto");
+            st.put("typec_partner_connected", true);
             st.put("daemon_pid", 4812);
             st.put("system_server_pid", 1940);
             mLastStatus = st;
@@ -770,6 +855,8 @@ public final class MainActivity extends Activity {
                         || !Objects.equals(hidModeNow, mLastRenderedHidMode)
                         || showToastOnErr) {
                     renderCurrentTab();
+                } else {
+                    syncTouchpadGestureGuard();
                 }
             });
         });
@@ -876,6 +963,8 @@ public final class MainActivity extends Activity {
     // ==================== Tab Rendering ====================
 
     private void renderCurrentTab() {
+        cancelActivePadInteraction();
+        mCancelActivePadInteraction = null;
         mHzBadge = null;
         mContentHost.removeAllViews();
         if (mCurrentTab == 0) {
@@ -886,6 +975,7 @@ public final class MainActivity extends Activity {
             renderSystemTab();
         }
         restartTelemetryLoopIfNeeded();
+        syncTouchpadGestureGuard();
     }
 
     private void restartTelemetryLoopIfNeeded() {
@@ -1360,6 +1450,18 @@ public final class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
 
+        // Prevent Android/HyperOS edge back-swipe from hijacking touchpad edge gestures
+        pad.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int w = r - l;
+            int h = b - t;
+            if (w > 0 && h > 0) {
+                try {
+                    v.setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, 0, w, h)));
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+
         final TextView padHint = new TextView(this);
         final String idlePadText;
         if (!hidActive) {
@@ -1418,20 +1520,119 @@ public final class MainActivity extends Activity {
         final float unitsPerPxY = (padGain * 4095f) / (surfHmm * pxPerMmY);
         final float[] precAnchor = new float[]{0f, 0f};
 
-        // State for Universal Mouse mode
+        // Shared ergonomic tap-to-click & double-tap-drag tuning (all 3 HID modes)
         final float density = getResources().getDisplayMetrics().density;
+        final long TAP_MAX_DUR_MS = 260L;
+        final long MULTI_TAP_MAX_DUR_MS = 290L;
+        final long TAP_DRAG_WINDOW_MS = 155L;
+        final long TAP_DEADZONE_MS = 75L;
+        final float tapSlop1f = dp(16);
+        final float tapSlop2f = dp(22);
+        final float tapDeadzone1f = Math.max(2f, density * 3.5f);
+
+        final boolean[] padDragging = new boolean[1];
+        final Runnable restorePadIdleVisual = () -> {
+            if (!padDragging[0]) {
+                pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
+            }
+        };
+        final Runnable flashLeftClick = () -> {
+            try { pad.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
+            if (!padDragging[0]) {
+                pad.setBackground(makeRounded(C_CYAN_BG, dp(14), dp(2), C_CYAN));
+                mUi.removeCallbacks(restorePadIdleVisual);
+                mUi.postDelayed(restorePadIdleVisual, 90L);
+            }
+        };
+        final Runnable flashSecondaryClick = () -> {
+            try { pad.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
+            if (!padDragging[0]) {
+                pad.setBackground(makeRounded(C_INDIGO_BG, dp(14), dp(2), C_INDIGO));
+                mUi.removeCallbacks(restorePadIdleVisual);
+                mUi.postDelayed(restorePadIdleVisual, 95L);
+            }
+        };
+
+        // Precision (PTP / Apple) tap-to-click + double-tap-drag state (zero-GC primitive arrays)
+        final int[] precTapIds = new int[]{-1, -1};
+        final float[] precDownX = new float[2];
+        final float[] precDownY = new float[2];
+        final float[] precMaxDisp = new float[2];
+        final int[] precLastX = new int[]{2048, 2048};
+        final int[] precLastY = new int[]{2048, 2048};
+        final long[] precDownTime = new long[1];
+        final long[] precDragStartedAt = new long[1];
+        final int[] precMaxPointers = new int[1];
+        final boolean[] precDeadzoneBroken = new boolean[1];
+        final boolean[] precPendingTap = new boolean[1];
+        final int[] precHeldId = new int[]{0};
+
+        final Runnable pendingPrecSingleClick = () -> {
+            if (!precPendingTap[0]) return;
+            precPendingTap[0] = false;
+            if (!mDemoMode && hidActive && mTouchStream != null && mHeldMouseButtons == 0) {
+                long nowMs = SystemClock.uptimeMillis();
+                cIds[0] = precHeldId[0] & 0x0F;
+                cTips[0] = true;
+                cConfs[0] = true;
+                cPress[0] = 220;
+                cXs[0] = precLastX[0];
+                cYs[0] = precLastY[0];
+                mTouchStream.sendTouchFrameDelayed(0x01, 1,
+                        cIds, cTips, cConfs, cPress, cXs, cYs, nowMs, true, 0);
+                cTips[0] = false;
+                cPress[0] = 0;
+                mTouchStream.sendTouchFrameDelayed(0x00, 1,
+                        cIds, cTips, cConfs, cPress, cXs, cYs, nowMs + 22L, true, 22);
+            }
+            if (hidActive || mDemoMode) {
+                flashLeftClick.run();
+            }
+        };
+
+        // State for Universal Mouse mode (zero-GC primitive arrays)
         final float[] lastXY = new float[2];
         final float[] accumXY = new float[2];
         final float[] accumScroll = new float[1];
         final long[] downTime = new long[1];
         final long[] lastMoveTime = new long[1];
-        final float[] totalMove = new float[1];
+        final long[] mouseDragStartedAt = new long[1];
+        final int[] mouseTapIds = new int[]{-1, -1, -1};
+        final float[] mouseDownX = new float[3];
+        final float[] mouseDownY = new float[3];
+        final float[] mouseMaxDisp = new float[3];
+        final boolean[] mouseDeadzoneBroken = new boolean[1];
         final int[] maxPointers = new int[1];
-        final long[] lastTapUpAt = new long[1];
-        final boolean[] padDragging = new boolean[1];
+        final boolean[] mousePendingTap = new boolean[1];
         final Runnable pendingSingleClick = () -> {
-            if (!padDragging[0] && mHeldMouseButtons == 0 && !mDemoMode && mTouchStream != null) {
+            if (!mousePendingTap[0]) return;
+            mousePendingTap[0] = false;
+            if (!padDragging[0] && mHeldMouseButtons == 0 && !mDemoMode && hidActive && mTouchStream != null) {
                 mTouchStream.click(0x01);
+            }
+            if (!padDragging[0] && mHeldMouseButtons == 0 && (hidActive || mDemoMode)) {
+                flashLeftClick.run();
+            }
+        };
+
+        mCancelActivePadInteraction = () -> {
+            mUi.removeCallbacks(pendingPrecSingleClick);
+            mUi.removeCallbacks(pendingSingleClick);
+            mUi.removeCallbacks(restorePadIdleVisual);
+            boolean hadDeferredPrecision = precPendingTap[0] || (isPrecisionMode && padDragging[0]);
+            precPendingTap[0] = false;
+            mousePendingTap[0] = false;
+            if (padDragging[0]) {
+                padDragging[0] = false;
+                pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
+                padHint.setText(idlePadText);
+                padHint.setTextColor(C_MUTED);
+                if (!mDemoMode && hidActive && mTouchStream != null && !isPrecisionMode) {
+                    mTouchStream.setButtons(mHeldMouseButtons);
+                }
+            }
+            if (hadDeferredPrecision && !mDemoMode && hidActive && mTouchStream != null) {
+                mTouchStream.releaseAll();
             }
         };
 
@@ -1448,98 +1649,297 @@ public final class MainActivity extends Activity {
 
             if (isPrecisionMode) {
                 // ===== 5-Finger Precision (Windows PTP / Apple Magic Trackpad) Unbuffered Path =====
-                // Anchors first touch to virtual center (2048, 2048) with isotropic physical DPI scaling
-                // so dragging/scrolling continues smoothly even when fingers leave the pad rectangle.
+                // Supports 1000Hz multi-touch, 1-finger clickpad tap, 2-finger instant right-click,
+                // and double-tap-and-drag across native PTP/Apple MT2 and BIOS/iPadOS fallback hosts.
                 int pc = ev.getPointerCount();
                 int count = Math.min(5, pc);
 
                 if (act == MotionEvent.ACTION_DOWN) {
+                    long now = ev.getEventTime();
                     precAnchor[0] = ev.getX(0);
                     precAnchor[1] = ev.getY(0);
-                }
+                    precDownTime[0] = now;
+                    precMaxPointers[0] = 1;
+                    precDeadzoneBroken[0] = false;
+                    precTapIds[0] = ev.getPointerId(0);
+                    precTapIds[1] = -1;
+                    precDownX[0] = ev.getX(0);
+                    precDownY[0] = ev.getY(0);
+                    precMaxDisp[0] = 0f;
+                    precMaxDisp[1] = 0f;
+                    precLastX[0] = 2048;
+                    precLastY[0] = 2048;
+                    mActiveFingers = 1;
 
-                if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                    if (precPendingTap[0] && mHeldMouseButtons == 0) {
+                        // 2nd touch within TAP_DRAG_WINDOW_MS -> Double-Tap-and-Drag (or Double-Click)
+                        mUi.removeCallbacks(pendingPrecSingleClick);
+                        precPendingTap[0] = false;
+                        padDragging[0] = true;
+                        precDragStartedAt[0] = now;
+                        try { pad.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
+                        pad.setBackground(makeRounded(C_GREEN_BG, dp(14), dp(2), C_GREEN_GLOW));
+                        padHint.setText(getString(R.string.input_dragging_hint));
+                        padHint.setTextColor(C_GREEN);
+                    } else {
+                        precHeldId[0] = ev.getPointerId(0) & 0x0F;
+                    }
+
+                    int effBtns = mHeldMouseButtons | (padDragging[0] ? 0x01 : 0);
+                    cIds[0] = precHeldId[0] & 0x0F;
+                    cTips[0] = true;
+                    cConfs[0] = true;
+                    cPress[0] = padDragging[0] ? 220 : mapPressure(ev.getPressure(0), true);
+                    cXs[0] = 2048;
+                    cYs[0] = 2048;
+                    if (!mDemoMode && hidActive && mTouchStream != null) {
+                        mTouchStream.sendTouchFrame(effBtns, 1,
+                                cIds, cTips, cConfs, cPress, cXs, cYs, now, true);
+                    }
+                    updateTelemetryBadge();
+                    return true;
+                } else if (act == MotionEvent.ACTION_POINTER_DOWN) {
+                    long now = ev.getEventTime();
+                    precMaxPointers[0] = Math.max(precMaxPointers[0], pc);
+                    precDeadzoneBroken[0] = true;
+
+                    // If user tapped a window then immediately placed 2 fingers to scroll, cancel accidental drag
+                    if (padDragging[0] && (now - precDragStartedAt[0]) < 80L && precMaxDisp[0] < dp(8)) {
+                        padDragging[0] = false;
+                        pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
+                        padHint.setText(idlePadText);
+                        padHint.setTextColor(C_MUTED);
+                    }
+
+                    if (pc == 2 && precTapIds[1] == -1) {
+                        int idx = ev.getActionIndex();
+                        if (idx >= 0 && idx < pc) {
+                            precTapIds[1] = ev.getPointerId(idx);
+                            precDownX[1] = ev.getX(idx);
+                            precDownY[1] = ev.getY(idx);
+                            precMaxDisp[1] = 0f;
+                            precLastX[1] = mapAnchoredCoord(ev.getX(idx), precAnchor[0], unitsPerPxX);
+                            precLastY[1] = mapAnchoredCoord(ev.getY(idx), precAnchor[1], unitsPerPxY);
+                        }
+                    }
+
                     mActiveFingers = count;
+                    int effBtns = mHeldMouseButtons | (padDragging[0] ? 0x01 : 0);
                     for (int p = 0; p < count; p++) {
-                        cIds[p] = ev.getPointerId(p) & 0x0F;
+                        int pid = ev.getPointerId(p);
+                        cIds[p] = (padDragging[0] && pid == precTapIds[0]) ? (precHeldId[0] & 0x0F) : (pid & 0x0F);
                         cTips[p] = true;
                         cConfs[p] = true;
-                        cPress[p] = mapPressure(ev.getPressure(p), true);
+                        cPress[p] = padDragging[0] ? 220 : mapPressure(ev.getPressure(p), true);
                         cXs[p] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
                         cYs[p] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
                     }
                     if (!mDemoMode && hidActive && mTouchStream != null) {
-                        mTouchStream.sendTouchFrame(mHeldMouseButtons, count,
-                                cIds, cTips, cConfs, cPress, cXs, cYs, ev.getEventTime(), true);
+                        mTouchStream.sendTouchFrame(effBtns, count,
+                                cIds, cTips, cConfs, cPress, cXs, cYs, now, true);
                     }
                     updateTelemetryBadge();
                     return true;
                 } else if (act == MotionEvent.ACTION_MOVE) {
                     mActiveFingers = count;
+                    long now = ev.getEventTime();
+                    for (int p = 0; p < pc; p++) {
+                        int pid = ev.getPointerId(p);
+                        int slot = (pid == precTapIds[0]) ? 0 : ((pid == precTapIds[1]) ? 1 : -1);
+                        if (slot >= 0) {
+                            float disp = (float) Math.hypot(ev.getX(p) - precDownX[slot], ev.getY(p) - precDownY[slot]);
+                            if (disp > precMaxDisp[slot]) precMaxDisp[slot] = disp;
+                            precLastX[slot] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
+                            precLastY[slot] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
+                        }
+                    }
+
+                    // Suppress tiny landing micro-jitter during initial 75ms of a 1-finger tap for accurate clicking
+                    if (count == 1 && !padDragging[0] && !precDeadzoneBroken[0] && mHeldMouseButtons == 0) {
+                        if ((now - precDownTime[0]) < TAP_DEADZONE_MS && precMaxDisp[0] < tapDeadzone1f) {
+                            return true;
+                        }
+                        precDeadzoneBroken[0] = true;
+                    }
+
+                    int effBtns = mHeldMouseButtons | (padDragging[0] ? 0x01 : 0);
                     if (!mDemoMode && hidActive && mTouchStream != null) {
                         int hist = ev.getHistorySize();
                         // Emit EVERY historical unbuffered sample first
                         for (int hi = 0; hi < hist; hi++) {
                             long tMs = ev.getHistoricalEventTime(hi);
                             for (int p = 0; p < count; p++) {
-                                cIds[p] = ev.getPointerId(p) & 0x0F;
+                                int pid = ev.getPointerId(p);
+                                cIds[p] = (padDragging[0] && pid == precTapIds[0]) ? (precHeldId[0] & 0x0F) : (pid & 0x0F);
                                 cTips[p] = true;
                                 cConfs[p] = true;
-                                cPress[p] = mapPressure(ev.getHistoricalPressure(p, hi), true);
+                                cPress[p] = padDragging[0] ? 220 : mapPressure(ev.getHistoricalPressure(p, hi), true);
                                 cXs[p] = mapAnchoredCoord(ev.getHistoricalX(p, hi), precAnchor[0], unitsPerPxX);
                                 cYs[p] = mapAnchoredCoord(ev.getHistoricalY(p, hi), precAnchor[1], unitsPerPxY);
                             }
-                            mTouchStream.sendTouchFrame(mHeldMouseButtons, count,
+                            mTouchStream.sendTouchFrame(effBtns, count,
                                     cIds, cTips, cConfs, cPress, cXs, cYs, tMs, false);
                         }
                         // Emit current sample
                         for (int p = 0; p < count; p++) {
-                            cIds[p] = ev.getPointerId(p) & 0x0F;
+                            int pid = ev.getPointerId(p);
+                            cIds[p] = (padDragging[0] && pid == precTapIds[0]) ? (precHeldId[0] & 0x0F) : (pid & 0x0F);
                             cTips[p] = true;
                             cConfs[p] = true;
-                            cPress[p] = mapPressure(ev.getPressure(p), true);
+                            cPress[p] = padDragging[0] ? 220 : mapPressure(ev.getPressure(p), true);
                             cXs[p] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
                             cYs[p] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
                         }
-                        mTouchStream.sendTouchFrame(mHeldMouseButtons, count,
-                                cIds, cTips, cConfs, cPress, cXs, cYs, ev.getEventTime(), false);
+                        mTouchStream.sendTouchFrame(effBtns, count,
+                                cIds, cTips, cConfs, cPress, cXs, cYs, now, false);
                     }
                     return true;
                 } else if (act == MotionEvent.ACTION_POINTER_UP) {
                     int upIdx = ev.getActionIndex();
+                    for (int p = 0; p < pc; p++) {
+                        int pid = ev.getPointerId(p);
+                        int slot = (pid == precTapIds[0]) ? 0 : ((pid == precTapIds[1]) ? 1 : -1);
+                        if (slot >= 0) {
+                            float disp = (float) Math.hypot(ev.getX(p) - precDownX[slot], ev.getY(p) - precDownY[slot]);
+                            if (disp > precMaxDisp[slot]) precMaxDisp[slot] = disp;
+                            precLastX[slot] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
+                            precLastY[slot] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
+                        }
+                    }
                     int outCount = 0;
+                    int effBtns = mHeldMouseButtons | (padDragging[0] ? 0x01 : 0);
                     for (int p = 0; p < pc && outCount < 5; p++) {
                         boolean lifting = (p == upIdx);
-                        cIds[outCount] = ev.getPointerId(p) & 0x0F;
+                        int pid = ev.getPointerId(p);
+                        cIds[outCount] = (padDragging[0] && pid == precTapIds[0]) ? (precHeldId[0] & 0x0F) : (pid & 0x0F);
                         cTips[outCount] = !lifting;
                         cConfs[outCount] = true;
-                        cPress[outCount] = lifting ? 0 : mapPressure(ev.getPressure(p), true);
+                        cPress[outCount] = lifting ? 0 : (padDragging[0] ? 220 : mapPressure(ev.getPressure(p), true));
                         cXs[outCount] = mapAnchoredCoord(ev.getX(p), precAnchor[0], unitsPerPxX);
                         cYs[outCount] = mapAnchoredCoord(ev.getY(p), precAnchor[1], unitsPerPxY);
                         outCount++;
                     }
                     if (!mDemoMode && hidActive && mTouchStream != null) {
-                        mTouchStream.sendTouchFrame(mHeldMouseButtons, outCount,
+                        mTouchStream.sendTouchFrame(effBtns, outCount,
                                 cIds, cTips, cConfs, cPress, cXs, cYs, ev.getEventTime(), true);
                     }
                     mActiveFingers = Math.max(0, Math.min(5, pc - 1));
                     updateTelemetryBadge();
                     return true;
                 } else if (act == MotionEvent.ACTION_UP) {
-                    cIds[0] = ev.getPointerId(0) & 0x0F;
-                    cTips[0] = false;
-                    cConfs[0] = true;
-                    cPress[0] = 0;
-                    cXs[0] = mapAnchoredCoord(ev.getX(0), precAnchor[0], unitsPerPxX);
-                    cYs[0] = mapAnchoredCoord(ev.getY(0), precAnchor[1], unitsPerPxY);
-                    if (!mDemoMode && hidActive && mTouchStream != null) {
-                        mTouchStream.sendTouchFrame(mHeldMouseButtons, 1,
-                                cIds, cTips, cConfs, cPress, cXs, cYs, ev.getEventTime(), true);
+                    long now = ev.getEventTime();
+                    long dur = now - precDownTime[0];
+                    int pid0 = ev.getPointerId(0);
+                    int slot0 = (pid0 == precTapIds[0]) ? 0 : ((pid0 == precTapIds[1]) ? 1 : 0);
+                    float disp0 = (float) Math.hypot(ev.getX(0) - precDownX[slot0], ev.getY(0) - precDownY[slot0]);
+                    if (disp0 > precMaxDisp[slot0]) precMaxDisp[slot0] = disp0;
+                    int finalX = mapAnchoredCoord(ev.getX(0), precAnchor[0], unitsPerPxX);
+                    int finalY = mapAnchoredCoord(ev.getY(0), precAnchor[1], unitsPerPxY);
+                    precLastX[slot0] = finalX;
+                    precLastY[slot0] = finalY;
+
+                    if (padDragging[0]) {
+                        padDragging[0] = false;
+                        pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
+                        padHint.setText(idlePadText);
+                        padHint.setTextColor(C_MUTED);
+                        boolean quickDoubleTap = (precMaxPointers[0] == 1
+                                && dur < TAP_MAX_DUR_MS
+                                && precMaxDisp[0] < tapSlop1f
+                                && mHeldMouseButtons == 0);
+                        if (quickDoubleTap) {
+                            // Tap 2 pressed Click #1 on ACTION_DOWN; cleanly finish Click #1 then emit Click #2 + lift
+                            if (!mDemoMode && hidActive && mTouchStream != null) {
+                                cIds[0] = precHeldId[0] & 0x0F;
+                                cConfs[0] = true;
+                                cXs[0] = finalX;
+                                cYs[0] = finalY;
+                                cTips[0] = true;
+                                cPress[0] = 64;
+                                mTouchStream.sendTouchFrameDelayed(0x00, 1,
+                                        cIds, cTips, cConfs, cPress, cXs, cYs, now, true, 0);
+                                cPress[0] = 220;
+                                mTouchStream.sendTouchFrameDelayed(0x01, 1,
+                                        cIds, cTips, cConfs, cPress, cXs, cYs, now + 26L, true, 26);
+                                cTips[0] = false;
+                                cPress[0] = 0;
+                                mTouchStream.sendTouchFrameDelayed(0x00, 1,
+                                        cIds, cTips, cConfs, cPress, cXs, cYs, now + 48L, true, 22);
+                            }
+                            if (hidActive || mDemoMode) flashLeftClick.run();
+                        } else if (!mDemoMode && hidActive && mTouchStream != null) {
+                            cIds[0] = precHeldId[0] & 0x0F;
+                            cTips[0] = false;
+                            cConfs[0] = true;
+                            cPress[0] = 0;
+                            cXs[0] = finalX;
+                            cYs[0] = finalY;
+                            mTouchStream.sendTouchFrame(mHeldMouseButtons, 1,
+                                    cIds, cTips, cConfs, cPress, cXs, cYs, now, true);
+                        }
+                    } else if (precMaxPointers[0] == 1 && dur < TAP_MAX_DUR_MS
+                            && precMaxDisp[0] < tapSlop1f && mHeldMouseButtons == 0) {
+                        // Defer finger lift for TAP_DRAG_WINDOW_MS: commits 1-finger Clickpad Left Click
+                        // before lifting (suppressing OS duplicate tap-to-click) or upgrades seamlessly to Drag!
+                        precPendingTap[0] = true;
+                        mUi.removeCallbacks(pendingPrecSingleClick);
+                        mUi.postDelayed(pendingPrecSingleClick, TAP_DRAG_WINDOW_MS);
+                    } else if (precMaxPointers[0] == 2 && dur < MULTI_TAP_MAX_DUR_MS
+                            && precMaxDisp[0] < tapSlop2f && precMaxDisp[1] < tapSlop2f
+                            && mHeldMouseButtons == 0) {
+                        // Instant 2-finger Right Click (0ms delay):
+                        // - Apple MT2: native 2-finger Clickpad press (btn=1) + 3-packet lift
+                        // - Win PTP: Confidence=false cancels duplicate native 2F tap + Mouse TLC Right Click
+                        if (!mDemoMode && hidActive && mTouchStream != null) {
+                            int id0 = (precTapIds[0] >= 0 ? precTapIds[0] : pid0) & 0x0F;
+                            int id1 = (precTapIds[1] >= 0 ? precTapIds[1] : ((id0 + 1) & 0x0F)) & 0x0F;
+                            if (id1 == id0) id1 = (id0 + 1) & 0x0F;
+                            cIds[0] = id0;
+                            cIds[1] = id1;
+                            cConfs[0] = isAppleMode;
+                            cConfs[1] = isAppleMode;
+                            cXs[0] = precLastX[0];
+                            cYs[0] = precLastY[0];
+                            cXs[1] = precLastX[1];
+                            cYs[1] = precLastY[1];
+                            cTips[0] = true;
+                            cTips[1] = true;
+                            cPress[0] = 220;
+                            cPress[1] = 220;
+                            mTouchStream.sendTouchFrameDelayed(0x02, 2,
+                                    cIds, cTips, cConfs, cPress, cXs, cYs, now, true, 0);
+                            cTips[0] = false;
+                            cTips[1] = false;
+                            cPress[0] = 0;
+                            cPress[1] = 0;
+                            mTouchStream.sendTouchFrameDelayed(0x00, 2,
+                                    cIds, cTips, cConfs, cPress, cXs, cYs, now + 24L, true, 24);
+                        }
+                        if (hidActive || mDemoMode) flashSecondaryClick.run();
+                    } else {
+                        cIds[0] = pid0 & 0x0F;
+                        cTips[0] = false;
+                        cConfs[0] = true;
+                        cPress[0] = 0;
+                        cXs[0] = finalX;
+                        cYs[0] = finalY;
+                        if (!mDemoMode && hidActive && mTouchStream != null) {
+                            mTouchStream.sendTouchFrame(mHeldMouseButtons, 1,
+                                    cIds, cTips, cConfs, cPress, cXs, cYs, now, true);
+                        }
                     }
                     mActiveFingers = 0;
                     updateTelemetryBadge();
                     return true;
                 } else if (act == MotionEvent.ACTION_CANCEL) {
+                    mUi.removeCallbacks(pendingPrecSingleClick);
+                    precPendingTap[0] = false;
+                    if (padDragging[0]) {
+                        padDragging[0] = false;
+                        pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
+                        padHint.setText(idlePadText);
+                        padHint.setTextColor(C_MUTED);
+                    }
                     mActiveFingers = 0;
                     if (!mDemoMode && hidActive && mTouchStream != null) {
                         mTouchStream.releaseAll();
@@ -1553,21 +1953,32 @@ public final class MainActivity extends Activity {
             // ===== Universal Mouse Unbuffered Path (port 22292) =====
             if (act == MotionEvent.ACTION_DOWN) {
                 mActiveFingers = 1;
-                lastXY[0] = ev.getX();
-                lastXY[1] = ev.getY();
+                lastXY[0] = ev.getX(0);
+                lastXY[1] = ev.getY(0);
                 accumXY[0] = 0f;
                 accumXY[1] = 0f;
                 accumScroll[0] = 0f;
-                totalMove[0] = 0f;
                 long now = ev.getEventTime();
                 downTime[0] = now;
                 lastMoveTime[0] = now;
                 maxPointers[0] = 1;
+                mouseDeadzoneBroken[0] = false;
+                mouseTapIds[0] = ev.getPointerId(0);
+                mouseTapIds[1] = -1;
+                mouseTapIds[2] = -1;
+                mouseDownX[0] = ev.getX(0);
+                mouseDownY[0] = ev.getY(0);
+                mouseMaxDisp[0] = 0f;
+                mouseMaxDisp[1] = 0f;
+                mouseMaxDisp[2] = 0f;
 
-                // Tap-and-hold drag gesture (2nd touch within 230ms)
-                if (now - lastTapUpAt[0] <= 230L) {
+                // Tap-and-hold drag gesture (2nd touch while single tap is still pending)
+                if (mousePendingTap[0] && mHeldMouseButtons == 0) {
                     mUi.removeCallbacks(pendingSingleClick);
+                    mousePendingTap[0] = false;
                     padDragging[0] = true;
+                    mouseDragStartedAt[0] = now;
+                    try { pad.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
                     pad.setBackground(makeRounded(C_GREEN_BG, dp(14), dp(2), C_GREEN_GLOW));
                     padHint.setText(getString(R.string.input_dragging_hint));
                     padHint.setTextColor(C_GREEN);
@@ -1578,19 +1989,58 @@ public final class MainActivity extends Activity {
                 updateTelemetryBadge();
                 return true;
             } else if (act == MotionEvent.ACTION_POINTER_DOWN) {
-                mActiveFingers = Math.min(5, ev.getPointerCount());
-                maxPointers[0] = Math.max(maxPointers[0], ev.getPointerCount());
-                if (ev.getPointerCount() >= 2) {
+                long now = ev.getEventTime();
+                int pc = ev.getPointerCount();
+                mActiveFingers = Math.min(5, pc);
+                maxPointers[0] = Math.max(maxPointers[0], pc);
+                mouseDeadzoneBroken[0] = true;
+
+                // Rescue accidental drag if user immediately drops 2nd finger to scroll
+                if (padDragging[0] && (now - mouseDragStartedAt[0]) < 80L && mouseMaxDisp[0] < dp(8)) {
+                    padDragging[0] = false;
+                    pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
+                    padHint.setText(idlePadText);
+                    padHint.setTextColor(C_MUTED);
+                    if (!mDemoMode && hidActive && mTouchStream != null) {
+                        mTouchStream.setButtons(mHeldMouseButtons);
+                    }
+                }
+
+                int idx = ev.getActionIndex();
+                if (idx >= 0 && idx < pc) {
+                    int pid = ev.getPointerId(idx);
+                    for (int s = 1; s < 3; s++) {
+                        if (mouseTapIds[s] == -1) {
+                            mouseTapIds[s] = pid;
+                            mouseDownX[s] = ev.getX(idx);
+                            mouseDownY[s] = ev.getY(idx);
+                            mouseMaxDisp[s] = 0f;
+                            break;
+                        }
+                    }
+                }
+                if (pc >= 2) {
                     lastXY[0] = (ev.getX(0) + ev.getX(1)) * 0.5f;
                     lastXY[1] = (ev.getY(0) + ev.getY(1)) * 0.5f;
-                    lastMoveTime[0] = ev.getEventTime();
+                    lastMoveTime[0] = now;
                 }
                 updateTelemetryBadge();
                 return true;
             } else if (act == MotionEvent.ACTION_POINTER_UP) {
-                mActiveFingers = Math.max(0, Math.min(5, ev.getPointerCount() - 1));
+                int pc = ev.getPointerCount();
+                for (int p = 0; p < pc; p++) {
+                    int pid = ev.getPointerId(p);
+                    for (int s = 0; s < 3; s++) {
+                        if (mouseTapIds[s] == pid) {
+                            float d = (float) Math.hypot(ev.getX(p) - mouseDownX[s], ev.getY(p) - mouseDownY[s]);
+                            if (d > mouseMaxDisp[s]) mouseMaxDisp[s] = d;
+                            break;
+                        }
+                    }
+                }
+                mActiveFingers = Math.max(0, Math.min(5, pc - 1));
                 int remainIdx = (ev.getActionIndex() == 0) ? 1 : 0;
-                if (ev.getPointerCount() > remainIdx) {
+                if (pc > remainIdx) {
                     lastXY[0] = ev.getX(remainIdx);
                     lastXY[1] = ev.getY(remainIdx);
                     lastMoveTime[0] = ev.getEventTime();
@@ -1598,15 +2048,26 @@ public final class MainActivity extends Activity {
                 updateTelemetryBadge();
                 return true;
             } else if (act == MotionEvent.ACTION_MOVE) {
-                mActiveFingers = Math.min(5, ev.getPointerCount());
-                if (ev.getPointerCount() >= 2 && !padDragging[0]) {
+                int pc = ev.getPointerCount();
+                mActiveFingers = Math.min(5, pc);
+                for (int p = 0; p < pc; p++) {
+                    int pid = ev.getPointerId(p);
+                    for (int s = 0; s < 3; s++) {
+                        if (mouseTapIds[s] == pid) {
+                            float d = (float) Math.hypot(ev.getX(p) - mouseDownX[s], ev.getY(p) - mouseDownY[s]);
+                            if (d > mouseMaxDisp[s]) mouseMaxDisp[s] = d;
+                            break;
+                        }
+                    }
+                }
+
+                if (pc >= 2 && !padDragging[0]) {
                     float midX = (ev.getX(0) + ev.getX(1)) * 0.5f;
                     float midY = (ev.getY(0) + ev.getY(1)) * 0.5f;
                     float dy = midY - lastXY[1];
                     lastXY[0] = midX;
                     lastXY[1] = midY;
                     lastMoveTime[0] = ev.getEventTime();
-                    totalMove[0] += Math.abs(dy);
                     accumScroll[0] += dy / (density * 11f);
                     int steps = (int) accumScroll[0];
                     if (steps != 0) {
@@ -1616,6 +2077,17 @@ public final class MainActivity extends Activity {
                         }
                     }
                     return true;
+                }
+
+                // Suppress tiny landing jitter during initial 75ms of a 1-finger tap
+                if (pc == 1 && !padDragging[0] && !mouseDeadzoneBroken[0] && mHeldMouseButtons == 0) {
+                    if ((ev.getEventTime() - downTime[0]) < TAP_DEADZONE_MS && mouseMaxDisp[0] < tapDeadzone1f) {
+                        lastXY[0] = ev.getX(0);
+                        lastXY[1] = ev.getY(0);
+                        lastMoveTime[0] = ev.getEventTime();
+                        return true;
+                    }
+                    mouseDeadzoneBroken[0] = true;
                 }
 
                 // Process EVERY historical sample + current sample with MacBook nonlinear acceleration
@@ -1637,7 +2109,6 @@ public final class MainActivity extends Activity {
                     float dxDp = rawDx / density;
                     float dyDp = rawDy / density;
                     float distDp = (float) Math.hypot(dxDp, dyDp);
-                    totalMove[0] += Math.abs(rawDx) + Math.abs(rawDy);
 
                     float speedDpPerMs = distDp / (float) dt;
                     float gain = 1.45f + Math.min(3.0f, 1.25f * (float) Math.pow(speedDpPerMs, 0.85));
@@ -1662,32 +2133,56 @@ public final class MainActivity extends Activity {
                 int iy = Math.round(accumXY[1]);
                 long now = ev.getEventTime();
                 long dur = now - downTime[0];
+                int pid0 = ev.getPointerId(0);
+                for (int s = 0; s < 3; s++) {
+                    if (mouseTapIds[s] == pid0) {
+                        float d = (float) Math.hypot(ev.getX(0) - mouseDownX[s], ev.getY(0) - mouseDownY[s]);
+                        if (d > mouseMaxDisp[s]) mouseMaxDisp[s] = d;
+                        break;
+                    }
+                }
+                float maxMultiDisp = Math.max(mouseMaxDisp[0], Math.max(mouseMaxDisp[1], mouseMaxDisp[2]));
+
                 if (padDragging[0]) {
                     padDragging[0] = false;
                     pad.setBackground(makeRounded(C_SURFACE_ALT, dp(14), padIdleStroke, padIdleBorder));
                     padHint.setText(idlePadText);
                     padHint.setTextColor(C_MUTED);
+                    boolean quickDoubleTap = (act == MotionEvent.ACTION_UP
+                            && maxPointers[0] == 1 && dur < TAP_MAX_DUR_MS
+                            && mouseMaxDisp[0] < tapSlop1f && mHeldMouseButtons == 0);
                     if (!mDemoMode && hidActive && mTouchStream != null) {
                         if (ix != 0 || iy != 0) {
                             mTouchStream.addMove(ix, iy, mHeldMouseButtons | 0x01);
                         }
                         mTouchStream.setButtons(mHeldMouseButtons);
-                        if (dur < 170L && totalMove[0] < dp(12)) {
+                        if (quickDoubleTap) {
                             mTouchStream.click(0x01);
                         }
                     }
-                    lastTapUpAt[0] = 0L;
-                } else if (dur < 200L && totalMove[0] < dp(12)) {
-                    if (maxPointers[0] >= 2) {
-                        if (!mDemoMode && hidActive && mTouchStream != null) {
-                            mTouchStream.click(0x02);
-                        }
-                        lastTapUpAt[0] = 0L;
-                    } else {
-                        lastTapUpAt[0] = now;
-                        mUi.removeCallbacks(pendingSingleClick);
-                        mUi.postDelayed(pendingSingleClick, 165L);
+                    if (quickDoubleTap && (hidActive || mDemoMode)) {
+                        flashLeftClick.run();
                     }
+                } else if (act == MotionEvent.ACTION_UP && mHeldMouseButtons == 0
+                        && maxPointers[0] == 1 && dur < TAP_MAX_DUR_MS && mouseMaxDisp[0] < tapSlop1f) {
+                    mousePendingTap[0] = true;
+                    mUi.removeCallbacks(pendingSingleClick);
+                    mUi.postDelayed(pendingSingleClick, TAP_DRAG_WINDOW_MS);
+                } else if (act == MotionEvent.ACTION_UP && mHeldMouseButtons == 0
+                        && maxPointers[0] == 2 && dur < MULTI_TAP_MAX_DUR_MS && maxMultiDisp < tapSlop2f) {
+                    if (!mDemoMode && hidActive && mTouchStream != null) {
+                        mTouchStream.click(0x02);
+                    }
+                    if (hidActive || mDemoMode) flashSecondaryClick.run();
+                } else if (act == MotionEvent.ACTION_UP && mHeldMouseButtons == 0
+                        && maxPointers[0] >= 3 && dur < MULTI_TAP_MAX_DUR_MS && maxMultiDisp < tapSlop2f) {
+                    if (!mDemoMode && hidActive && mTouchStream != null) {
+                        mTouchStream.click(0x04);
+                    }
+                    if (hidActive || mDemoMode) flashSecondaryClick.run();
+                } else if (act == MotionEvent.ACTION_CANCEL) {
+                    mUi.removeCallbacks(pendingSingleClick);
+                    mousePendingTap[0] = false;
                 } else if ((ix != 0 || iy != 0) && !mDemoMode && hidActive && mTouchStream != null) {
                     mTouchStream.addMove(ix, iy, mHeldMouseButtons);
                 }
@@ -1981,6 +2476,8 @@ public final class MainActivity extends Activity {
             int act = ev.getActionMasked();
             if (act == MotionEvent.ACTION_DOWN) {
                 v.getParent().requestDisallowInterceptTouchEvent(true);
+                cancelActivePadInteraction();
+                try { btn.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
                 mHeldMouseButtons |= mask;
                 btn.setBackground(makeRounded(C_CYAN, dp(9), dp(1), C_CYAN));
                 btn.setTextColor(C_WHITE);
@@ -2106,6 +2603,81 @@ public final class MainActivity extends Activity {
             modeCard.addView(ipTv);
         }
         mContentHost.addView(modeCard);
+
+        // 1b. Manual USB-C Role Switcher Card (Auto / Guest / Host + Power Sink / Source)
+        String rawDataRole = mLastStatus.optString("data_role", "");
+        String rawPowerRole = mLastStatus.optString("power_role", "");
+        String manualRole = mLastStatus.optString("typec_manual_role", "auto");
+        boolean partnerConn = mLastStatus.optBoolean("typec_partner_connected", false)
+                || mLastStatus.optBoolean("vbus_online", false)
+                || "CONFIGURED".equalsIgnoreCase(mLastStatus.optString("kernel_state", ""));
+        boolean liveIsHost = partnerConn && (rawDataRole.contains("[host]") || "host".equals(rawDataRole));
+        boolean liveIsGuest = partnerConn && (rawDataRole.contains("[device]") || "device".equals(rawDataRole));
+        boolean liveIsSource = partnerConn && (rawPowerRole.contains("[source]") || "source".equals(rawPowerRole));
+        boolean liveIsSink = partnerConn && (rawPowerRole.contains("[sink]") || "sink".equals(rawPowerRole));
+
+        LinearLayout roleCard = makeCard(dp(14), dp(12));
+        LinearLayout roleHdr = new LinearLayout(this);
+        roleHdr.setOrientation(LinearLayout.HORIZONTAL);
+        roleHdr.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView roleTitle = makeSectionTitle(getString(R.string.sys_role_title));
+        roleTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        roleHdr.addView(roleTitle);
+
+        String roleLiveTxt = liveIsHost ? getString(R.string.sys_role_live_host)
+                : (liveIsGuest ? getString(R.string.sys_role_live_guest) : getString(R.string.sys_role_live_unknown));
+        String pwrLiveTxt = liveIsSource ? getString(R.string.sys_power_live_source)
+                : (liveIsSink ? getString(R.string.sys_power_live_sink) : "");
+        String liveBadgeStr = pwrLiveTxt.isEmpty() ? roleLiveTxt : (roleLiveTxt + " · " + pwrLiveTxt);
+        int liveBadgeCol = liveIsHost ? C_AMBER : (liveIsGuest ? C_GREEN : C_MUTED);
+        int liveBadgeBg = liveIsHost ? C_AMBER_BG : (liveIsGuest ? C_GREEN_BG : C_SURFACE_ALT);
+        int liveBadgeBdr = liveIsHost ? C_AMBER_BORDER : (liveIsGuest ? C_GREEN_BORDER : C_BORDER);
+
+        TextView roleBadge = new TextView(this);
+        roleBadge.setText("● " + liveBadgeStr);
+        roleBadge.setTextColor(liveBadgeCol);
+        roleBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        roleBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        roleBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        roleBadge.setBackground(makeRounded(liveBadgeBg, dp(99), dp(1), liveBadgeBdr));
+        roleHdr.addView(roleBadge);
+        roleCard.addView(roleHdr);
+
+        TextView roleSub = new TextView(this);
+        roleSub.setText(getString(R.string.sys_role_desc));
+        roleSub.setTextColor(C_MUTED);
+        roleSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        roleSub.setPadding(0, dp(3), 0, dp(2));
+        roleCard.addView(roleSub);
+
+        LinearLayout roleRow1 = new LinearLayout(this);
+        roleRow1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rr1lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rr1lp.topMargin = dp(8);
+        roleRow1.setLayoutParams(rr1lp);
+        addCompositeToggleChip(roleRow1, getString(R.string.sys_role_auto), "auto".equals(manualRole), C_INDIGO, true,
+                () -> onUsbRoleChipTapped("auto"));
+        addCompositeToggleChip(roleRow1, getString(R.string.sys_role_guest), "device".equals(manualRole), C_GREEN, true,
+                () -> onUsbRoleChipTapped("device"));
+        addCompositeToggleChip(roleRow1, getString(R.string.sys_role_host), "host".equals(manualRole), C_AMBER, false,
+                () -> onUsbRoleChipTapped("host"));
+        roleCard.addView(roleRow1);
+
+        LinearLayout roleRow2 = new LinearLayout(this);
+        roleRow2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rr2lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rr2lp.topMargin = dp(8);
+        roleRow2.setLayoutParams(rr2lp);
+        addCompositeToggleChip(roleRow2, getString(R.string.sys_power_sink), liveIsSink, C_CYAN, true,
+                () -> onUsbPowerRoleChipTapped("sink"));
+        addCompositeToggleChip(roleRow2, getString(R.string.sys_power_source), liveIsSource, C_AMBER, false,
+                () -> onUsbPowerRoleChipTapped("source"));
+        roleCard.addView(roleRow2);
+
+        mContentHost.addView(roleCard);
 
         // 2. Battery Protection Switch
         boolean chgSusp = mLastStatus.optBoolean("charge_suspended", false);
@@ -2593,6 +3165,34 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void onUsbRoleChipTapped(String targetRole) {
+        if (mDemoMode) {
+            try {
+                mLastStatus.put("typec_manual_role", targetRole);
+                if ("host".equals(targetRole)) {
+                    mLastStatus.put("data_role", "[host] device");
+                } else if ("device".equals(targetRole)) {
+                    mLastStatus.put("data_role", "host [device]");
+                }
+                updateStatusPill();
+                renderCurrentTab();
+            } catch (Exception ignored) {}
+            return;
+        }
+        runAction(getString(R.string.toast_switching_role), () -> mClient.setUsbRole(targetRole));
+    }
+
+    private void onUsbPowerRoleChipTapped(String targetPower) {
+        if (mDemoMode) {
+            try {
+                mLastStatus.put("power_role", "source".equals(targetPower) ? "[source] sink" : "source [sink]");
+                renderCurrentTab();
+            } catch (Exception ignored) {}
+            return;
+        }
+        runAction(getString(R.string.toast_switching_role), () -> mClient.setUsbPowerRole(targetPower));
+    }
+
     private void addCompositeToggleChip(LinearLayout parent, String label, boolean active, int accent,
                                         boolean addRightMargin, Runnable onTap) {
         TextView chip = new TextView(this);
@@ -2660,7 +3260,7 @@ public final class MainActivity extends Activity {
 
         final String[] selectedMode = new String[]{recMode};
         final boolean[] rwEnabled = new boolean[]{!"fat32".equals(recMode) && !"dvd".equals(recMode) && !defaultIso};
-        final boolean[] usb3Enabled = new boolean[]{false};
+        final boolean[] usb3Enabled = new boolean[]{true};
         final boolean[] appendEnabled = new boolean[]{false};
         final boolean[] pureBiosEnabled = new boolean[]{false};
 
@@ -2762,7 +3362,7 @@ public final class MainActivity extends Activity {
         rwSwRef[0] = addDialogSwitch(advBox,
                 getString(R.string.adv_rw_title), getString(R.string.adv_rw_desc),
                 rwEnabled[0], v -> rwEnabled[0] = v);
-        addDialogSwitch(advBox,
+        final Switch usb3Sw = addDialogSwitch(advBox,
                 getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
                 usb3Enabled[0], v -> usb3Enabled[0] = v);
         addDialogSwitch(advBox,
@@ -2770,7 +3370,13 @@ public final class MainActivity extends Activity {
                 appendEnabled[0], v -> appendEnabled[0] = v);
         addDialogSwitch(advBox,
                 getString(R.string.adv_pure_bios_title), getString(R.string.adv_pure_bios_desc),
-                pureBiosEnabled[0], v -> pureBiosEnabled[0] = v);
+                pureBiosEnabled[0], v -> {
+                    pureBiosEnabled[0] = v;
+                    if (v && usb3Enabled[0]) {
+                        usb3Enabled[0] = false;
+                        usb3Sw.setChecked(false);
+                    }
+                });
 
         final AlertDialog[] dlgRef = new AlertDialog[1];
         TextView delLink = new TextView(this);
@@ -2871,7 +3477,7 @@ public final class MainActivity extends Activity {
                 (overrideFolder != null && !overrideFolder.isEmpty()) ? overrideFolder : pickSmartDefaultIsoFolder()
         };
         final boolean[] rwEnabled = new boolean[]{false};
-        final boolean[] usb3Enabled = new boolean[]{false};
+        final boolean[] usb3Enabled = new boolean[]{true};
         final boolean[] pureBiosEnabled = new boolean[]{false};
 
         ScrollView sv = new ScrollView(this);
@@ -2998,12 +3604,18 @@ public final class MainActivity extends Activity {
         advBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER));
         advBox.setPadding(dp(12), dp(8), dp(12), dp(8));
 
-        addDialogSwitch(advBox,
+        final Switch ventoyUsb3Sw = addDialogSwitch(advBox,
                 getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
                 usb3Enabled[0], v -> usb3Enabled[0] = v);
         addDialogSwitch(advBox,
                 getString(R.string.adv_pure_bios_title), getString(R.string.adv_pure_bios_desc),
-                pureBiosEnabled[0], v -> pureBiosEnabled[0] = v);
+                pureBiosEnabled[0], v -> {
+                    pureBiosEnabled[0] = v;
+                    if (v && usb3Enabled[0]) {
+                        usb3Enabled[0] = false;
+                        ventoyUsb3Sw.setChecked(false);
+                    }
+                });
         box.addView(advBox);
 
         advToggle.setOnClickListener(v -> {
@@ -3036,7 +3648,7 @@ public final class MainActivity extends Activity {
         };
         final String[] selectedFs = new String[]{"dir_exfat"};
         final boolean[] rwEnabled = new boolean[]{true};
-        final boolean[] usb3Enabled = new boolean[]{false};
+        final boolean[] usb3Enabled = new boolean[]{true};
         final boolean[] appendEnabled = new boolean[]{false};
         final boolean[] pureBiosEnabled = new boolean[]{false};
 
@@ -3180,7 +3792,7 @@ public final class MainActivity extends Activity {
         advBox.setBackground(makeRounded(C_SURFACE_ALT, dp(10), dp(1), C_BORDER));
         advBox.setPadding(dp(12), dp(8), dp(12), dp(8));
 
-        addDialogSwitch(advBox,
+        final Switch folderUsb3Sw = addDialogSwitch(advBox,
                 getString(R.string.adv_usb3_title), getString(R.string.adv_usb3_desc),
                 usb3Enabled[0], v -> usb3Enabled[0] = v);
         addDialogSwitch(advBox,
@@ -3188,7 +3800,13 @@ public final class MainActivity extends Activity {
                 appendEnabled[0], v -> appendEnabled[0] = v);
         addDialogSwitch(advBox,
                 getString(R.string.adv_pure_bios_title), getString(R.string.adv_pure_bios_desc),
-                pureBiosEnabled[0], v -> pureBiosEnabled[0] = v);
+                pureBiosEnabled[0], v -> {
+                    pureBiosEnabled[0] = v;
+                    if (v && usb3Enabled[0]) {
+                        usb3Enabled[0] = false;
+                        folderUsb3Sw.setChecked(false);
+                    }
+                });
         box.addView(advBox);
 
         advToggle.setOnClickListener(v -> {

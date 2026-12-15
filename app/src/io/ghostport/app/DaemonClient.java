@@ -135,7 +135,10 @@ public final class DaemonClient {
             if ("pure_bios".equals(effStrategy)) {
                 o.put("pure_bios", true);
             }
-            o.put("usb_speed", usbSpeed != null ? usbSpeed : "hs");
+            String effSpeed = (usbSpeed != null && !usbSpeed.isEmpty())
+                    ? usbSpeed
+                    : ("pure_bios".equals(effStrategy) ? "hs" : "ss");
+            o.put("usb_speed", effSpeed);
             o.put("engine", "auto");
             o.put("append", append);
             if (netMode != null) o.put("net", netMode);
@@ -227,6 +230,26 @@ public final class DaemonClient {
         }
     }
 
+    public ApiResult setUsbRole(String role) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("role", role != null ? role : "auto");
+            return call("POST", "/api/role", o, 14000);
+        } catch (Exception e) {
+            return new ApiResult(false, 0, null, e.getMessage());
+        }
+    }
+
+    public ApiResult setUsbPowerRole(String powerRole) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("power_role", powerRole != null ? powerRole : "sink");
+            return call("POST", "/api/role", o, 10000);
+        } catch (Exception e) {
+            return new ApiResult(false, 0, null, e.getMessage());
+        }
+    }
+
     public ApiResult popup() {
         return call("POST", "/api/popup", new JSONObject(), 6000);
     }
@@ -297,6 +320,16 @@ public final class DaemonClient {
             if (buttons != 0) o.put("buttons", buttons);
             if (click != null && !click.isEmpty()) o.put("click", click);
             return call("POST", "/api/hid/mouse", o, 3000);
+        } catch (Exception e) {
+            return new ApiResult(false, 0, null, e.getMessage());
+        }
+    }
+
+    public ApiResult setTouchpadGestureGuard(boolean block) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("block", block);
+            return call("POST", "/api/hid/gesture_guard", o, 3000);
         } catch (Exception e) {
             return new ApiResult(false, 0, null, e.getMessage());
         }

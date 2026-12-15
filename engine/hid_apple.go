@@ -221,8 +221,8 @@ func encodeAppleTrackpad2Report(frame TouchFrame) []byte {
 	var buttons byte
 	anyActive := false
 	if frame.FrameType != touchFrameRelease {
-		buttons = frame.Buttons & 0x01
-		if buttons != 0 {
+		if (frame.Buttons & 0x03) != 0 {
+			buttons = 1
 			anyActive = true
 		}
 		if frame.FrameType == touchFrameMultitouch {
@@ -369,13 +369,14 @@ func buildAppleSelectorReply(reg byte) []byte {
 // ==================== Apple Magic Trackpad 2 Profile & Stateful Encoder ====================
 
 type appleProfile struct {
-	mu          sync.Mutex
-	mtEnabled   bool
-	selectedReg byte
-	touchActive [16]bool
-	startTime   time.Time
-	lastMilliTs uint32
-	fallback    mouseDeltaFallback
+	mu                   sync.Mutex
+	mtEnabled            bool
+	selectedReg          byte
+	touchActive          [16]bool
+	syntheticRightActive bool
+	startTime            time.Time
+	lastMilliTs          uint32
+	fallback             mouseDeltaFallback
 }
 
 func newAppleProfile() *appleProfile {
@@ -394,6 +395,7 @@ func (a *appleProfile) Reset() {
 	a.mtEnabled = false
 	a.selectedReg = 0
 	a.touchActive = [16]bool{}
+	a.syntheticRightActive = false
 	a.startTime = time.Now()
 	a.lastMilliTs = 0
 	a.fallback.Reset()
@@ -496,12 +498,14 @@ func (a *appleProfile) HandleSetReport(reportType, reportID byte, data []byte) b
 	case 0x02:
 		a.mtEnabled = val != 0
 		a.touchActive = [16]bool{}
+		a.syntheticRightActive = false
 		a.fallback.Reset()
 		return true
 	case 0xF1:
 		if val != 0 {
 			a.mtEnabled = true
 			a.touchActive = [16]bool{}
+			a.syntheticRightActive = false
 			a.fallback.Reset()
 		}
 		return true
@@ -544,8 +548,25 @@ func (a *appleProfile) EncodeFrame(frame TouchFrame) [][]byte {
 func (a *appleProfile) encodeButtonOnlyLocked(buttons byte) [][]byte {
 	btn := buttons & 0x01
 	ms := a.nextMilliTsLocked()
-	// Right-click button (bit 1) maps to a quick 2-finger click at center in native Apple MT mode.
+	// Right-click button (bit 1) maps to a native 2-finger clickpad press at center in Apple MT mode.
 	if (buttons & 0x02) != 0 {
+		var out [][]byte
+		if !a.syntheticRightActive {
+			lead := make([]byte, appleMTHeaderSize+2*appleMTFingerSize)
+			lead[0] = appleReportIDTouch
+			lead[1] = 0
+			lead[7] = 0x03
+			lead[8] = 0x31
+			putAppleTimestamp(lead[9:12], ms)
+			packAppleFinger(lead[12:21], -400, 0, appleFingerTypeIndex, appleTouchStateStart, 20, 20, 10, 5, 1)
+			packAppleFinger(lead[21:30], 400, 0, appleFingerTypeIndex, appleTouchStateStart, 20, 20, 10, 5, 2)
+			out = append(out, lead)
+			ms += 4
+			a.lastMilliTs = ms
+			a.syntheticRightActive = true
+			a.touchActive[0] = true
+			a.touchActive[1] = true
+		}
 		buf := make([]byte, appleMTHeaderSize+2*appleMTFingerSize)
 		buf[0] = appleReportIDTouch
 		buf[1] = 1
@@ -554,7 +575,42 @@ func (a *appleProfile) encodeButtonOnlyLocked(buttons byte) [][]byte {
 		putAppleTimestamp(buf[9:12], ms)
 		packAppleFinger(buf[12:21], -400, 0, appleFingerTypeIndex, appleTouchStateActive, 20, 20, 10, 120, 1)
 		packAppleFinger(buf[21:30], 400, 0, appleFingerTypeIndex, appleTouchStateActive, 20, 20, 10, 120, 2)
-		return [][]byte{buf}
+		out = append(out, buf)
+		return out
+	}
+	if a.syntheticRightActive {
+		a.syntheticRightActive = false
+		a.touchActive = [16]bool{}
+		pkt1 := make([]byte, appleMTHeaderSize+2*appleMTFingerSize)
+		pkt1[0] = appleReportIDTouch
+		pkt1[1] = btn
+		pkt1[7] = 0x02
+		pkt1[8] = 0x31
+		putAppleTimestamp(pkt1[9:12], ms)
+		packAppleFinger(pkt1[12:21], -400, 0, appleFingerTypeIndex, appleTouchStateStop, 0, 0, 0, 0, 1)
+		packAppleFinger(pkt1[21:30], 400, 0, appleFingerTypeIndex, appleTouchStateStop, 0, 0, 0, 0, 2)
+
+		ms2 := ms + 10
+		a.lastMilliTs = ms2
+		pkt2 := make([]byte, len(pkt1))
+		copy(pkt2, pkt1)
+		putAppleTimestamp(pkt2[9:12], ms2)
+		pkt2[12+3] &= 0x03
+		pkt2[21+3] &= 0x03
+
+		ms3 := ms2 + 10
+		a.lastMilliTs = ms3
+		pkt3 := make([]byte, appleMTHeaderSize)
+		pkt3[0] = appleReportIDTouch
+		pkt3[1] = btn
+		if btn != 0 {
+			pkt3[7] = 0x03
+		} else {
+			pkt3[7] = 0x02
+		}
+		pkt3[8] = 0x31
+		putAppleTimestamp(pkt3[9:12], ms3)
+		return [][]byte{pkt1, pkt2, pkt3}
 	}
 	buf := make([]byte, appleMTHeaderSize)
 	buf[0] = appleReportIDTouch
@@ -570,12 +626,58 @@ func (a *appleProfile) encodeButtonOnlyLocked(buttons byte) [][]byte {
 }
 
 func (a *appleProfile) encodeMultitouchLocked(frame TouchFrame) [][]byte {
+	a.syntheticRightActive = false
 	n := int(frame.ContactCount)
 	if n > touchMaxContacts {
 		n = touchMaxContacts
 	}
-	btn := frame.Buttons & 0x01
+	// Both bit 0 (1-finger left clickpad) and bit 1 (2-finger right clickpad) actuate
+	// Apple Magic Trackpad 2's unified physical clickpad switch (buf[1] = 1).
+	btn := byte(0)
+	if (frame.Buttons & 0x03) != 0 {
+		btn = 1
+	}
 	inputActive := btn != 0
+
+	// If a physical clickpad press arrives while any touching finger has not yet transitioned
+	// through kTouchStateStart (e.g. second finger briefly lifted during a 2-finger tap),
+	// emit a clean lead-in Start/Active contact frame (btn=0, p=5) 4ms before the click frame.
+	var out [][]byte
+	if btn != 0 && n > 0 {
+		needLead := false
+		for i := 0; i < n; i++ {
+			c := frame.Contacts[i]
+			tid := int(c.ID % 15)
+			if !a.touchActive[tid] {
+				needLead = true
+				break
+			}
+		}
+		if needLead {
+			leadMs := a.nextMilliTsLocked()
+			lead := make([]byte, appleMTHeaderSize+n*appleMTFingerSize)
+			lead[0] = appleReportIDTouch
+			lead[1] = 0
+			lead[7] = 0x03
+			lead[8] = 0x31
+			putAppleTimestamp(lead[9:12], leadMs)
+			for i := 0; i < n; i++ {
+				c := frame.Contacts[i]
+				tid := int(c.ID % 15)
+				state := byte(appleTouchStateActive)
+				if !a.touchActive[tid] {
+					state = appleTouchStateStart
+					a.touchActive[tid] = true
+				}
+				ax := scaleAppleX(c.X)
+				ay := scaleAppleY(c.Y)
+				tdata := lead[appleMTHeaderSize+i*appleMTFingerSize : appleMTHeaderSize+(i+1)*appleMTFingerSize]
+				packAppleFinger(tdata, ax, ay, appleFingerTypeIndex, state, 20, 20, 10, 5, byte(tid+1))
+			}
+			out = append(out, lead)
+			a.lastMilliTs = leadMs + 3 // nextMilliTsLocked() below produces leadMs + 4
+		}
+	}
 
 	ms := a.nextMilliTsLocked()
 	buf := make([]byte, appleMTHeaderSize+n*appleMTFingerSize)
@@ -624,7 +726,8 @@ func (a *appleProfile) encodeMultitouchLocked(frame TouchFrame) [][]byte {
 
 	if inputActive {
 		buf[7] = 0x03
-		return [][]byte{buf}
+		out = append(out, buf)
+		return out
 	}
 
 	// All fingers lifted: emit exact VoodooInput 3-step Apple lift-off sequence so macOS
@@ -656,7 +759,7 @@ func (a *appleProfile) encodeMultitouchLocked(frame TouchFrame) [][]byte {
 	pkt3[8] = 0x31
 	putAppleTimestamp(pkt3[9:12], ms3)
 
-	return [][]byte{buf, pkt2, pkt3}
+	return append(out, buf, pkt2, pkt3)
 }
 
 func (a *appleProfile) ReleaseReports(scanTime uint16) [][]byte {
@@ -667,6 +770,7 @@ func (a *appleProfile) ReleaseReports(scanTime uint16) [][]byte {
 
 func (a *appleProfile) releaseLocked() [][]byte {
 	a.touchActive = [16]bool{}
+	a.syntheticRightActive = false
 	a.fallback.Reset()
 	if a.mtEnabled {
 		ms := a.nextMilliTsLocked()

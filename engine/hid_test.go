@@ -625,3 +625,121 @@ func TestTouchWireParserRoundTripAndStreamServer(t *testing.T) {
 		t.Fatalf("timed out waiting for automatic disconnect Mouse release report")
 	}
 }
+
+func TestAppleAndPtpTapToClickSequences(t *testing.T) {
+	// 1. Apple MT2: 2-finger tap right-click when finger 1 briefly lifted before ACTION_UP
+	//    must emit a clean Start/Active lead-in (btn=0, p=5) followed by Clickpad press (btn=1, p=120),
+	//    then a 3-packet lift-off on release.
+	a := newAppleProfile()
+	if !a.HandleSetReport(hidReportTypeFeature, 0x02, []byte{0x02, 0x01}) {
+		t.Fatalf("Apple MT activation failed")
+	}
+	// Finger 0 touches down
+	_ = a.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		ContactCount: 1,
+		Contacts:     [touchMaxContacts]TouchContact{{ID: 0, TipDown: true, Confidence: true, X: 1800, Y: 2048}},
+	})
+	// 2-finger tap right-click arrives with Buttons=0x02 while finger 1 is not active yet
+	rcOut := a.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		Buttons:      0x02,
+		ContactCount: 2,
+		Contacts: [touchMaxContacts]TouchContact{
+			{ID: 0, TipDown: true, Confidence: true, X: 1800, Y: 2048},
+			{ID: 1, TipDown: true, Confidence: true, X: 2300, Y: 2048},
+		},
+	})
+	if len(rcOut) != 2 {
+		t.Fatalf("expected 2-packet Apple lead-in + clickpad press, got %d pkts", len(rcOut))
+	}
+	if rcOut[0][1] != 0 || rcOut[0][7] != 0x03 || len(rcOut[0]) != appleMTHeaderSize+2*appleMTFingerSize {
+		t.Fatalf("unexpected Apple lead-in packet: len=%d hdr=%x", len(rcOut[0]), rcOut[0][:12])
+	}
+	if rcOut[1][1] != 1 || rcOut[1][7] != 0x03 || rcOut[1][12+7] != 120 || rcOut[1][21+7] != 120 {
+		t.Fatalf("unexpected Apple clickpad press packet: btn=%d active=%x p0=%d p1=%d",
+			rcOut[1][1], rcOut[1][7], rcOut[1][12+7], rcOut[1][21+7])
+	}
+	// Release & lift -> exact 3-packet VoodooInput lift sequence
+	rcLift := a.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		Buttons:      0x00,
+		ContactCount: 2,
+		Contacts: [touchMaxContacts]TouchContact{
+			{ID: 0, TipDown: false, Confidence: true, X: 1800, Y: 2048},
+			{ID: 1, TipDown: false, Confidence: true, X: 2300, Y: 2048},
+		},
+	})
+	if len(rcLift) != 3 || rcLift[0][1] != 0 || rcLift[0][7] != 0x02 || len(rcLift[2]) != appleMTHeaderSize {
+		t.Fatalf("expected 3-packet Apple right-click lift, got %d pkts", len(rcLift))
+	}
+
+	// 2. Apple button-only right-click (dedicated UI Right button) emits lead-in + click and 3-packet lift on release
+	btnDown := a.EncodeFrame(TouchFrame{FrameType: touchFrameMouse, Buttons: 0x02})
+	if len(btnDown) != 2 || btnDown[0][1] != 0 || btnDown[1][1] != 1 {
+		t.Fatalf("expected 2-packet Apple synthetic right button press, got %d pkts", len(btnDown))
+	}
+	btnUp := a.EncodeFrame(TouchFrame{FrameType: touchFrameMouse, Buttons: 0x00})
+	if len(btnUp) != 3 || btnUp[0][1] != 0 || btnUp[0][7] != 0x02 || len(btnUp[2]) != appleMTHeaderSize {
+		t.Fatalf("expected 3-packet Apple synthetic right button lift, got %d pkts", len(btnUp))
+	}
+
+	// 3. PTP Native Mode: 2-finger tap right-click with Confidence=false cancels native PTP tap
+	//    and delivers a clean single Mouse TLC Right Click (0x02 -> 0x00)
+	p := newPtpProfile()
+	if !p.HandleSetReport(hidReportTypeFeature, ptpReportIDInputMode, []byte{0x05, 0x03}) {
+		t.Fatalf("PTP InputMode 0x03 failed")
+	}
+	ptpRcDown := p.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		Buttons:      0x02,
+		ContactCount: 2,
+		Contacts: [touchMaxContacts]TouchContact{
+			{ID: 0, TipDown: true, Confidence: false, X: 1800, Y: 2048},
+			{ID: 1, TipDown: true, Confidence: false, X: 2300, Y: 2048},
+		},
+	})
+	if len(ptpRcDown) != 2 {
+		t.Fatalf("expected PTP cancel + Mouse right-down (2 pkts), got %d", len(ptpRcDown))
+	}
+	if (ptpRcDown[0][1]&0x01) != 0 || (ptpRcDown[0][6]&0x01) != 0 || ptpRcDown[0][29] != 0 {
+		t.Fatalf("expected Confidence=0 and Clickpad=0 on PTP right-click cancel: c0=0x%02x c1=0x%02x btn=%d",
+			ptpRcDown[0][1], ptpRcDown[0][6], ptpRcDown[0][29])
+	}
+	if ptpRcDown[1][0] != ptpReportIDMouse || ptpRcDown[1][1] != 0x02 {
+		t.Fatalf("expected Mouse TLC Right Down (0x02), got %x", ptpRcDown[1])
+	}
+	ptpRcUp := p.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		Buttons:      0x00,
+		ContactCount: 2,
+		Contacts: [touchMaxContacts]TouchContact{
+			{ID: 0, TipDown: false, Confidence: false, X: 1800, Y: 2048},
+			{ID: 1, TipDown: false, Confidence: false, X: 2300, Y: 2048},
+		},
+	})
+	if len(ptpRcUp) != 2 || ptpRcUp[1][0] != ptpReportIDMouse || ptpRcUp[1][1] != 0x00 {
+		t.Fatalf("expected PTP lift + Mouse TLC Right Up (0x00), got %d pkts", len(ptpRcUp))
+	}
+
+	// 4. PTP Fallback Mouse Mode (iPadOS/BIOS/WinPE): 1-finger clickpad tap emits Mouse Left (0x01 -> 0x00)
+	pFb := newPtpProfile()
+	fbDown := pFb.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		Buttons:      0x01,
+		ContactCount: 1,
+		Contacts:     [touchMaxContacts]TouchContact{{ID: 0, TipDown: true, Confidence: true, X: 2048, Y: 2048}},
+	})
+	fbUp := pFb.EncodeFrame(TouchFrame{
+		FrameType:    touchFrameMultitouch,
+		Buttons:      0x00,
+		ContactCount: 1,
+		Contacts:     [touchMaxContacts]TouchContact{{ID: 0, TipDown: false, Confidence: true, X: 2048, Y: 2048}},
+	})
+	if len(fbDown) != 1 || fbDown[0][0] != ptpReportIDMouse || fbDown[0][1] != 0x01 {
+		t.Fatalf("expected fallback Mouse Left Down, got %x", fbDown)
+	}
+	if len(fbUp) != 1 || fbUp[0][0] != ptpReportIDMouse || fbUp[0][1] != 0x00 {
+		t.Fatalf("expected fallback Mouse Left Up, got %x", fbUp)
+	}
+}

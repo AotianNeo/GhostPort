@@ -25,7 +25,7 @@ const (
 	cswStatusFailed     = 1
 	cswStatusPhaseError = 2
 
-	ioChunkBytes     = 256 * 1024
+	ioChunkBytes     = 1024 * 1024
 	maxMetaPadBytes  = 4096
 	maxPacketFS      = 64
 	maxPacketHS      = 512
@@ -90,13 +90,13 @@ func (t *ffsTransport) readOut(buf []byte) (int, error) {
 	if t.epOut < 0 {
 		return -1, syscall.ESHUTDOWN
 	}
-	return rawBulkReadTracked(t.epOut, buf, t.activeTid)
+	return rawBulkReadPinned(t.epOut, buf)
 }
 func (t *ffsTransport) writeIn(buf []byte) error {
 	if t.epIn < 0 {
 		return syscall.ESHUTDOWN
 	}
-	return writeBulkAllTracked(t.epIn, buf, t.activeTid)
+	return writeBulkAllPinned(t.epIn, buf)
 }
 func (t *ffsTransport) haltIn() {
 	if t.epIn >= 0 {
@@ -128,6 +128,10 @@ type botEngine struct {
 	bulkSessionActive bool
 	stopping          atomic.Bool
 	bulkTid           atomic.Int32
+	activeBulkGen     uint64
+	loggedInqGen      uint64
+	loggedCapGen      uint64
+	loggedReadGen     uint64
 
 	ioBuf []byte
 }
@@ -218,6 +222,7 @@ func (e *botEngine) runBulkLoop() {
 			return
 		}
 		lastGen = curGen
+		e.activeBulkGen = curGen
 
 		// Dynamic FunctionFS endpoint ownership: ONLY open ep1/ep2 upon FUNCTIONFS_ENABLE
 		// and ALWAYS close them immediately upon FUNCTIONFS_DISABLE/FUNCTIONFS_UNBIND/ESHUTDOWN
@@ -254,6 +259,7 @@ func (e *botEngine) runBulkLoop() {
 			e.tr = ft
 		}
 
+		unpin := pinBulkThread(&e.bulkTid)
 		for e.isGenActive(curGen) {
 			n, err := e.tr.readOut(cbw[:])
 			if err != nil {
@@ -299,6 +305,7 @@ func (e *botEngine) runBulkLoop() {
 
 			e.processCommand(tag, dataLen, dirIn, lunIdx, cbLen, cdb)
 		}
+		unpin()
 
 		if ft != nil {
 			_ = syscall.Close(ft.epIn)
@@ -503,6 +510,10 @@ func (e *botEngine) processCommand(tag, dataLen uint32, dirIn bool, lunIdx, cbLe
 		e.sendCSW(tag, 0, cswStatusGood)
 
 	case 0x25: // READ CAPACITY (10)
+		if !e.verbose && e.loggedCapGen != e.activeBulkGen {
+			e.loggedCapGen = e.activeBulkGen
+			log.Printf("[scsi] host READ_CAPACITY(10) lun=%d blocks=%d blkSize=%d", lunIdx, u.numBlks(), u.blkSize())
+		}
 		var resp [8]byte
 		lastLba := u.numBlks() - 1
 		if lastLba > 0xFFFFFFFF {
@@ -549,6 +560,10 @@ func (e *botEngine) processCommand(tag, dataLen uint32, dirIn bool, lunIdx, cbLe
 	case 0x28: // READ (10)
 		lba := uint64(binary.BigEndian.Uint32(cdb[2:6]))
 		cnt := uint64(binary.BigEndian.Uint16(cdb[7:9]))
+		if !e.verbose && e.loggedReadGen != e.activeBulkGen {
+			e.loggedReadGen = e.activeBulkGen
+			log.Printf("[scsi] host first READ(10) lun=%d lba=%d cnt=%d", lunIdx, lba, cnt)
+		}
 		e.handleReadBlocks(u, tag, dataLen, lba, cnt)
 
 	case 0xA8: // READ (12)
@@ -706,6 +721,10 @@ func (e *botEngine) handleInquiry(u *lunUnit, tag, dataLen uint32, cdb []byte) {
 		}
 	}
 
+	if !evpd && !e.verbose && e.loggedInqGen != e.activeBulkGen {
+		e.loggedInqGen = e.activeBulkGen
+		log.Printf("[scsi] host INQUIRY lun=%d pdt=0x%02x alloc=%d", lunNum, pdt, alloc)
+	}
 	var resp [36]byte
 	resp[0] = pdt
 	resp[1] = 0x80 // RMB = Removable

@@ -22,7 +22,8 @@ import (
 const (
 	hostMaxDepth     = 32
 	hostPoolMaxOpen  = 16
-	hostReadAheadSz  = 256 * 1024
+	hostSlabBytes    = 1024 * 1024 // 1 MiB per slab (aligned to USB 3.0 bulk chunks)
+	hostSlabCount    = 8           // 8 * 1 MiB = 8 MiB async sequential prefetch cache
 )
 
 type HostNode struct {
@@ -207,19 +208,23 @@ func ScanHostDir(dirPath string) (*HostTree, error) {
 }
 
 // HostFilePool provides bounded-FD zero-copy ReadAt across all files in a HostTree
-// with a lightweight 256 KiB sequential read-ahead buffer for full USB streaming speed.
+// with an 8 MiB (8 x 1 MiB) LRU slab cache and background sequential prefetch goroutine
+// so USB 3.0 reads hit hot RAM without stalling on UFS flash I/O.
 type HostFilePool struct {
 	files []*HostNode
 
-	mu    sync.Mutex
-	open  map[int]*poolEntry
-	clock uint64
+	mu      sync.Mutex
+	loadMu  sync.Mutex
+	loadBuf []byte
+	open    map[int]*poolEntry
+	clock   uint64
+	invGen  uint64
+	slabs   []hostCacheSlab
 
-	// Single-chunk sequential read-ahead buffer (fast path for ISO / large file streaming)
-	raFileIdx int
-	raOff     int64
-	raLen     int
-	raBuf     []byte
+	prefetchStarted bool
+	prefetchC       chan hostPrefetchReq
+	closed          bool
+	wg              sync.WaitGroup
 }
 
 type poolEntry struct {
@@ -227,13 +232,201 @@ type poolEntry struct {
 	lastUsed uint64
 }
 
+type hostCacheSlab struct {
+	fileIdx int
+	slabIdx int64
+	valid   int
+	lastUse uint64
+	data    []byte
+}
+
+type hostPrefetchReq struct {
+	fileIdx int
+	slabIdx int64
+}
+
 func NewHostFilePool(files []*HostNode) *HostFilePool {
-	return &HostFilePool{
-		files:     files,
-		open:      make(map[int]*poolEntry, hostPoolMaxOpen),
-		raFileIdx: -1,
-		raBuf:     make([]byte, hostReadAheadSz),
+	slabs := make([]hostCacheSlab, hostSlabCount)
+	for i := range slabs {
+		slabs[i].fileIdx = -1
+		slabs[i].slabIdx = -1
 	}
+	return &HostFilePool{
+		files: files,
+		open:  make(map[int]*poolEntry, hostPoolMaxOpen),
+		slabs: slabs,
+	}
+}
+
+func (p *HostFilePool) findSlabLocked(fileIdx int, slabIdx int64) int {
+	for i := range p.slabs {
+		if p.slabs[i].fileIdx == fileIdx && p.slabs[i].slabIdx == slabIdx {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *HostFilePool) pickVictimLocked() int {
+	best := 0
+	for i := range p.slabs {
+		if p.slabs[i].fileIdx < 0 {
+			return i
+		}
+		if p.slabs[i].lastUse < p.slabs[best].lastUse {
+			best = i
+		}
+	}
+	return best
+}
+
+func (p *HostFilePool) invalidateFileSlabsLocked(fileIdx int) {
+	p.invGen++
+	for i := range p.slabs {
+		if p.slabs[i].fileIdx == fileIdx {
+			p.slabs[i].fileIdx = -1
+			p.slabs[i].slabIdx = -1
+			p.slabs[i].valid = 0
+		}
+	}
+}
+
+func (p *HostFilePool) triggerPrefetchLocked(fileIdx int, nextSlab int64) {
+	if p.closed || fileIdx < 0 || fileIdx >= len(p.files) {
+		return
+	}
+	if nextSlab*hostSlabBytes >= p.files[fileIdx].Size {
+		return
+	}
+	if !p.prefetchStarted {
+		p.prefetchStarted = true
+		p.prefetchC = make(chan hostPrefetchReq, 8)
+		p.wg.Add(1)
+		go p.prefetchLoop()
+	}
+	select {
+	case p.prefetchC <- hostPrefetchReq{fileIdx: fileIdx, slabIdx: nextSlab}:
+	default:
+	}
+}
+
+func (p *HostFilePool) prefetchLoop() {
+	defer p.wg.Done()
+	for req := range p.prefetchC {
+		if req.fileIdx < 0 || req.fileIdx >= len(p.files) {
+			continue
+		}
+		fSize := p.files[req.fileIdx].Size
+		// Prefetch 3 slabs (3 MiB) ahead for full USB 3.0 SuperSpeed streaming
+		for delta := int64(0); delta < 3; delta++ {
+			target := req.slabIdx + delta
+			if target*hostSlabBytes >= fSize {
+				break
+			}
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				return
+			}
+			exists := p.findSlabLocked(req.fileIdx, target) >= 0
+			p.mu.Unlock()
+			if exists {
+				continue
+			}
+			_, _ = p.loadSlab(req.fileIdx, target)
+		}
+	}
+}
+
+func readFileExactOrEOF(f *os.File, buf []byte, off int64) (int, error) {
+	done := 0
+	for done < len(buf) {
+		n, err := f.ReadAt(buf[done:], off+int64(done))
+		done += n
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return done, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return done, nil
+}
+
+func (p *HostFilePool) loadSlab(fileIdx int, slabIdx int64) (int, error) {
+	if fileIdx < 0 || fileIdx >= len(p.files) {
+		return -1, fmt.Errorf("invalid host file index %d", fileIdx)
+	}
+	fileSize := p.files[fileIdx].Size
+	off := slabIdx * hostSlabBytes
+	if off >= fileSize {
+		return -1, nil
+	}
+	want := hostSlabBytes
+	if rem := fileSize - off; rem < int64(want) {
+		want = int(rem)
+	}
+
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return -1, os.ErrClosed
+	}
+	if slot := p.findSlabLocked(fileIdx, slabIdx); slot >= 0 {
+		p.clock++
+		p.slabs[slot].lastUse = p.clock
+		p.mu.Unlock()
+		return slot, nil
+	}
+	genBefore := p.invGen
+	f, err := p.getFileLocked(fileIdx)
+	p.mu.Unlock()
+	if err != nil {
+		return -1, err
+	}
+
+	if p.loadBuf == nil {
+		p.loadBuf = make([]byte, hostSlabBytes)
+	}
+	n, rerr := readFileExactOrEOF(f, p.loadBuf[:want], off)
+	if rerr != nil {
+		return -1, rerr
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return -1, os.ErrClosed
+	}
+	if p.invGen != genBefore {
+		return -1, nil
+	}
+	if slot := p.findSlabLocked(fileIdx, slabIdx); slot >= 0 {
+		p.clock++
+		p.slabs[slot].lastUse = p.clock
+		return slot, nil
+	}
+	slot := p.pickVictimLocked()
+	if p.slabs[slot].data == nil {
+		p.slabs[slot].data = make([]byte, hostSlabBytes)
+	}
+	if n < hostSlabBytes {
+		clear(p.loadBuf[n:])
+	}
+	// Zero-copy swap between loadBuf and victim slab buffer
+	p.slabs[slot].data, p.loadBuf = p.loadBuf, p.slabs[slot].data
+	p.clock++
+	p.slabs[slot].fileIdx = fileIdx
+	p.slabs[slot].slabIdx = slabIdx
+	p.slabs[slot].valid = n
+	p.slabs[slot].lastUse = p.clock
+	return slot, nil
 }
 
 func (p *HostFilePool) getFileLocked(fileIdx int) (*os.File, error) {
@@ -288,29 +481,38 @@ func (p *HostFilePool) ReadFileAt(fileIdx int, dst []byte, off int64) (int, erro
 		clear(dst[toRead:])
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	done := 0
 	for done < toRead {
 		curOff := off + int64(done)
 		rem := toRead - done
+		slabIdx := curOff / hostSlabBytes
+		inSlab := int(curOff % hostSlabBytes)
+		take := rem
+		if maxInSlab := hostSlabBytes - inSlab; take > maxInSlab {
+			take = maxInSlab
+		}
 
-		// Hit in 256 KiB sequential read-ahead buffer?
-		if p.raFileIdx == fileIdx && curOff >= p.raOff && curOff < p.raOff+int64(p.raLen) {
-			inBuf := int(curOff - p.raOff)
-			avail := p.raLen - inBuf
-			take := rem
-			if take > avail {
-				take = avail
+		// Fast path: hit in 8 MiB async-prefetched slab cache
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return done, os.ErrClosed
+		}
+		if slot := p.findSlabLocked(fileIdx, slabIdx); slot >= 0 {
+			p.clock++
+			p.slabs[slot].lastUse = p.clock
+			copy(dst[done:done+take], p.slabs[slot].data[inSlab:inSlab+take])
+			if inSlab+take >= hostSlabBytes/2 {
+				p.triggerPrefetchLocked(fileIdx, slabIdx+1)
 			}
-			copy(dst[done:done+take], p.raBuf[inBuf:inBuf+take])
+			p.mu.Unlock()
 			done += take
 			continue
 		}
+		p.mu.Unlock()
 
-		f, err := p.getFileLocked(fileIdx)
-		if err != nil {
+		// Cache miss: load 1 MiB slab outside mu, then copy & trigger async prefetch
+		if _, err := p.loadSlab(fileIdx, slabIdx); err != nil {
 			if os.IsNotExist(err) {
 				clear(dst[done:toRead])
 				break
@@ -318,36 +520,49 @@ func (p *HostFilePool) ReadFileAt(fileIdx int, dst []byte, off int64) (int, erro
 			return done, err
 		}
 
-		// Large direct read (>= 128 KiB): read straight into caller buffer without double copy
-		if rem >= hostReadAheadSz/2 {
-			n, rerr := f.ReadAt(dst[done:done+rem], curOff)
-			if rerr != nil && rerr != io.EOF {
-				return done + n, rerr
-			}
-			if n < rem {
-				clear(dst[done+n : done+rem])
-			}
-			done += rem
-			break
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return done, os.ErrClosed
 		}
+		if slot := p.findSlabLocked(fileIdx, slabIdx); slot >= 0 {
+			p.clock++
+			p.slabs[slot].lastUse = p.clock
+			copy(dst[done:done+take], p.slabs[slot].data[inSlab:inSlab+take])
+			p.triggerPrefetchLocked(fileIdx, slabIdx+1)
+			p.mu.Unlock()
+			done += take
+			continue
+		}
+		p.mu.Unlock()
 
-		// Small/medium read: refill 256 KiB aligned read-ahead chunk
-		chunkOff := curOff &^ 4095
-		want := hostReadAheadSz
-		if chunkOff+int64(want) > fileSize {
-			want = int(fileSize - chunkOff)
+		// Concurrent invalidation race: fallback to direct read under loadMu
+		p.loadMu.Lock()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			p.loadMu.Unlock()
+			return done, os.ErrClosed
 		}
-		n, rerr := f.ReadAt(p.raBuf[:want], chunkOff)
-		if rerr != nil && rerr != io.EOF {
-			return done, rerr
+		f, ferr := p.getFileLocked(fileIdx)
+		p.mu.Unlock()
+		if ferr != nil {
+			p.loadMu.Unlock()
+			if os.IsNotExist(ferr) {
+				clear(dst[done:toRead])
+				break
+			}
+			return done, ferr
 		}
-		if n <= 0 {
-			clear(dst[done:toRead])
-			break
+		n, rerr := readFileExactOrEOF(f, dst[done:done+take], curOff)
+		p.loadMu.Unlock()
+		if rerr != nil {
+			return done + n, rerr
 		}
-		p.raFileIdx = fileIdx
-		p.raOff = chunkOff
-		p.raLen = n
+		if n < take {
+			clear(dst[done+n : done+take])
+		}
+		done += take
 	}
 
 	return len(dst), nil
@@ -356,6 +571,8 @@ func (p *HostFilePool) ReadFileAt(fileIdx int, dst []byte, off int64) (int, erro
 func (p *HostFilePool) RenamePath(oldPath, newPath string) {
 	oldClean := filepath.Clean(oldPath)
 	newClean := filepath.Clean(newPath)
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for idx, n := range p.files {
@@ -365,16 +582,15 @@ func (p *HostFilePool) RenamePath(oldPath, newPath string) {
 				_ = e.f.Close()
 				delete(p.open, idx)
 			}
-			if p.raFileIdx == idx {
-				p.raFileIdx = -1
-				p.raLen = 0
-			}
+			p.invalidateFileSlabsLocked(idx)
 		}
 	}
 }
 
 func (p *HostFilePool) InvalidatePath(hostPath string) {
 	clean := filepath.Clean(hostPath)
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for idx, n := range p.files {
@@ -383,22 +599,38 @@ func (p *HostFilePool) InvalidatePath(hostPath string) {
 				_ = e.f.Close()
 				delete(p.open, idx)
 			}
-			if p.raFileIdx == idx {
-				p.raFileIdx = -1
-				p.raLen = 0
-			}
+			p.invalidateFileSlabsLocked(idx)
 		}
 	}
 }
 
 func (p *HostFilePool) Close() error {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	if p.prefetchStarted {
+		close(p.prefetchC)
+	}
+	p.mu.Unlock()
+	p.wg.Wait()
+
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, e := range p.open {
 		_ = e.f.Close()
 		delete(p.open, k)
 	}
-	p.raFileIdx = -1
-	p.raLen = 0
+	for i := range p.slabs {
+		p.slabs[i].fileIdx = -1
+		p.slabs[i].slabIdx = -1
+		p.slabs[i].valid = 0
+		p.slabs[i].data = nil
+	}
+	p.loadBuf = nil
 	return nil
 }

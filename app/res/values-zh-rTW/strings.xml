@@ -123,9 +123,9 @@
     <string name="input_mode_ptp">Win 精確式觸控板</string>
     <string name="input_mode_apple">Apple 觸控板</string>
     <string name="input_mode_mouse">通用滑鼠</string>
-    <string name="input_hint_ptp">1000 Hz Windows 精確式觸控板 · 單指移動 · 雙指捲動/右鍵 · 三四指手勢</string>
-    <string name="input_hint_apple">1000 Hz Apple 巧控板協定 · 原生 macOS 多指手勢與慣性捲動</string>
-    <string name="input_hint_mouse">通用 HID 滑鼠 · 單指移動 · 輕點左鍵 · 雙指輕點右鍵 · 雙指捲動</string>
+    <string name="input_hint_ptp">1000 Hz Windows 精確式觸控板 · 輕點左鍵 · 雙指輕點右鍵 · 雙擊拖曳 · 三四指手勢</string>
+    <string name="input_hint_apple">1000 Hz Apple 巧控板 · 輕點左鍵 · 雙指輕點右鍵 · 雙擊拖曳 · 原生多指手勢</string>
+    <string name="input_hint_mouse">通用 HID 滑鼠 · 輕點左鍵 · 雙指右鍵 · 三指中鍵 · 雙擊拖曳 · 雙指捲動</string>
     <string name="input_hint_disabled">啟用上方觸控鍵鼠設定，將螢幕化身為 1000 Hz USB 觸控板</string>
     <string name="input_dragging_hint">拖曳中 · 抬起手指放開</string>
     <string name="input_btn_left">左鍵</string>
@@ -210,4 +210,17 @@
     <string name="sys_mode_adb">ADB 除錯</string>
     <string name="sys_combo_desc">可與虛擬 Ventoy / 虛擬碟自由疊加開啟 NCM、RNDIS、ADB 與 MTP（點「僅充電」一鍵重設）</string>
     <string name="status_adb">ADB 除錯</string>
+    <string name="sys_role_title">USB-C 主從角色</string>
+    <string name="sys_role_desc">「自動」保護虛擬碟與網路不被 iPad 翻成主控；手動切「主控」前會自動安全卸載虛擬碟與共享網路</string>
+    <string name="sys_role_auto">自動</string>
+    <string name="sys_role_guest">從裝置 (Guest)</string>
+    <string name="sys_role_host">主控 (Host)</string>
+    <string name="sys_power_sink">受電 (Sink)</string>
+    <string name="sys_power_source">對外供電 (Source)</string>
+    <string name="sys_role_live_guest">從裝置</string>
+    <string name="sys_role_live_host">主控</string>
+    <string name="sys_role_live_unknown">未連接</string>
+    <string name="sys_power_live_sink">受電</string>
+    <string name="sys_power_live_source">供電</string>
+    <string name="toast_switching_role">正在切換 USB-C 角色…</string>
 </resources>

@@ -10,6 +10,18 @@ import (
 
 func kickThread(tid int) {}
 
+func pinBulkThread(activeTid *atomic.Int32) func() {
+	return func() {}
+}
+
+func rawBulkReadPinned(fd int, buf []byte) (int, error) {
+	return rawBulkReadTracked(fd, buf, nil)
+}
+
+func rawBulkWritePinned(fd int, buf []byte) (int, error) {
+	return rawBulkWriteTracked(fd, buf, nil)
+}
+
 func rawBulkRead(fd int, buf []byte) (int, error) {
 	return rawBulkReadTracked(fd, buf, nil)
 }

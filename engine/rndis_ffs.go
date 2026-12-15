@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -132,7 +134,7 @@ func buildRndisFfsDescriptors() []byte {
 	ssNotify := []byte{7, 0x05, 0x81, 0x03, 8, 0, 9}
 	ssNotifyComp := []byte{6, 0x30, 0, 0, 8, 0}
 	ssIn := []byte{7, 0x05, 0x82, 0x02, 0x00, 0x04, 0}
-	ssBulkComp := []byte{6, 0x30, 4, 0, 0, 0} // bMaxBurst=4 for high USB 3.0 throughput
+	ssBulkComp := []byte{6, 0x30, 15, 0, 0, 0} // bMaxBurst=15 (16 KiB SuperSpeed bursts)
 	ssOut := []byte{7, 0x05, 0x03, 0x02, 0x00, 0x04, 0}
 
 	buildSpeedBlock := func(notify, notifyComp, inEp, inComp, outEp, outComp []byte) ([]byte, uint32) {
@@ -379,7 +381,7 @@ func (r *rndisProtocol) queryOID(oid uint32) ([]byte, uint32) {
 	case oidGenMaximumFrameSize:
 		return u32(rndisMTU), rndisStatusSuccess
 	case oidGenLinkSpeed:
-		return u32(4250000), rndisStatusSuccess // 425 Mbps (units of 100 bps)
+		return u32(currentUsbLinkSpeed100bps()), rndisStatusSuccess
 	case oidGenTransmitBlockSize, oidGenReceiveBlockSize, oidGenMaximumTotalSize:
 		return u32(rndisMaxEthFrame), rndisStatusSuccess
 	case oidGenVendorID:
@@ -512,15 +514,40 @@ func decodeRndisPacketsInto(buf []byte, dst [][]byte) [][]byte {
 	return dst
 }
 
+// currentUsbLinkSpeed100bps queries Linux UDC current_speed and returns the
+// corresponding RNDIS OID_GEN_LINK_SPEED in units of 100 bps.
+func currentUsbLinkSpeed100bps() uint32 {
+	matches, _ := filepath.Glob("/sys/class/udc/*/current_speed")
+	for _, p := range matches {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		spd := strings.TrimSpace(string(b))
+		switch spd {
+		case "super-speed-plus":
+			return 75000000 // 7.5 Gbps (USB 3.2 Gen 2 10G effective payload rate)
+		case "super-speed":
+			return 37500000 // 3.75 Gbps (~3.8 Gbps in Windows, matching USB 3.0 NCM)
+		case "high-speed":
+			return 4250000 // 425 Mbps
+		case "full-speed":
+			return 120000 // 12 Mbps
+		}
+	}
+	return 4250000
+}
+
 // appendRndisPacketInto writes one 4-byte-aligned RNDIS_MSG_PACKET directly into dst[off:]
-// without any heap allocations. Returns the new write offset, or -1 if it would exceed maxBytes.
+// without any heap allocations. Returns the new write offset, or -1 if it would exceed maxBytes-1
+// (always reserving 1 byte for ZLP-avoidance padding on 64B boundaries).
 func appendRndisPacketInto(dst []byte, off int, frame []byte, maxBytes int) int {
 	if len(frame) == 0 {
 		return off
 	}
 	msgLen := rndisPacketHeaderSize + len(frame)
 	paddedLen := (msgLen + 3) &^ 3
-	if off+paddedLen > maxBytes || off+paddedLen > len(dst)-1 {
+	if off+paddedLen > maxBytes-1 || off+paddedLen > len(dst)-1 {
 		return -1
 	}
 	// Clear fixed 44-byte header and write essential RNDIS_MSG_PACKET fields

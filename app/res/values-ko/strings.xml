@@ -123,9 +123,9 @@
     <string name="input_mode_ptp">Win 정밀 터치패드</string>
     <string name="input_mode_apple">Apple 트랙패드</string>
     <string name="input_mode_mouse">범용 마우스</string>
-    <string name="input_hint_ptp">1000 Hz Windows 정밀 터치패드 · 한 손가락 이동 · 두 손가락 스크롤/우클릭 · 3/4손가락 제스처</string>
-    <string name="input_hint_apple">1000 Hz Apple Magic Trackpad · 네이티브 macOS 제스처 및 관성 스크롤</string>
-    <string name="input_hint_mouse">범용 HID 마우스 · 한 손가락 이동 · 탭 좌클릭 · 두 손가락 탭 우클릭 · 두 손가락 스크롤</string>
+    <string name="input_hint_ptp">1000 Hz Windows 정밀 터치패드 · 탭 좌클릭 · 두 손가락 우클릭 · 더블탭 드래그 · 다중 제스처</string>
+    <string name="input_hint_apple">1000 Hz Apple 트랙패드 · 탭 좌클릭 · 두 손가락 우클릭 · 더블탭 드래그 · 네이티브 제스처</string>
+    <string name="input_hint_mouse">범용 HID 마우스 · 탭 좌클릭 · 두 손가락 우클릭 · 세 손가락 중클릭 · 더블탭 드래그 · 두 손가락 스크롤</string>
     <string name="input_hint_disabled">위에서 가상 입력을 켜면 이 영역을 1000 Hz USB 터치패드로 사용할 수 있습니다</string>
     <string name="input_dragging_hint">드래그 중 · 손가락을 떼면 놓기</string>
     <string name="input_btn_left">좌클릭</string>
@@ -210,4 +210,17 @@
     <string name="sys_mode_adb">ADB 디버깅</string>
     <string name="sys_combo_desc">가상 Ventoy / 드라이브와 NCM·RNDIS·ADB·MTP를 함께 켜고 끕니다 (충전 전용으로 초기화)</string>
     <string name="status_adb">ADB 디버깅</string>
+    <string name="sys_role_title">USB-C 역할 전환 (Host / Guest)</string>
+    <string name="sys_role_desc">자동 모드는 가상 드라이브와 NCM을 iPad 호스트 전환으로부터 보호하며, Host 전환 시 기존 주변 장치를 안전하게 해제합니다</string>
+    <string name="sys_role_auto">자동</string>
+    <string name="sys_role_guest">Guest (장치)</string>
+    <string name="sys_role_host">Host (OTG)</string>
+    <string name="sys_power_sink">충전 (Sink)</string>
+    <string name="sys_power_source">공급 (Source)</string>
+    <string name="sys_role_live_guest">Guest</string>
+    <string name="sys_role_live_host">Host</string>
+    <string name="sys_role_live_unknown">미연결</string>
+    <string name="sys_power_live_sink">충전</string>
+    <string name="sys_power_live_source">공급</string>
+    <string name="toast_switching_role">USB-C 역할을 전환하는 중…</string>
 </resources>

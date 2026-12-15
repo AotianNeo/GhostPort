@@ -2,7 +2,7 @@
 
 # GhostPort
 
-**約 1.5 MB の単一 APK で、Root 化 Android 端末を仮想 Ventoy 起動ドライブ、ゼロコピー仮想 exFAT/FAT32 USB ディスク、1000 Hz Windows/Mac トラックパッド＆フルキーボードに変えるツール。**
+**約 1.8 MB の単一 APK で、Root 化 Android 端末を USB 3.0 仮想 Ventoy 起動ドライブ、ゼロコピー仮想 USB ディスク、VPN 共有対応の独自 USB ネットワークアダプタ（NCM/RNDIS）、1000 Hz Windows/Mac トラックパッド＆フルキーボードに変えるツール。**
 
 <p>
   <a href="README.md">English</a> ·
@@ -53,13 +53,14 @@
 
 ## 主な機能
 
-- **仮想 Ventoy モード（読み取り専用 / 読み書き対応）** — ISO フォルダを指定するだけで、PC 起動時の Ventoy メニューから直接 OS を選択可能。展開もコピーも不要で 4 GB 超の ISO・UEFI / BIOS に対応し、オプションの**読み書きモード**で PC から直接 ISO 追加や `ventoy.json` 編集もできます。
-- **マルチモード USB 複合マトリクス** — 1 本のケーブルで **Ventoy + NCM + ADB** や **exFAT 読み書き + ADB + トラックパッド** など複数機能を同時有効化。NCM・RNDIS・ADB・MTP・高精度タッチパッドを仮想ドライブを保ったまま個別に ON/OFF できます。
+- **USB 3.0 SuperSpeed 仮想ストレージ＆仮想 Ventoy（読み取り専用 / 読み書き対応）** — **USB 3.0 SuperSpeed（`bMaxBurst=15`）** をデフォルト有効化し、スラブ先読みとスレッド固定で ~270–290 MB/s（カーネルゼロコピー級）を実現。Pure BIOS モードでは自動で USB 2.0 へフォールバックします。ISO フォルダを指定するだけで PC 起動時に OS を選択可能（4 GB 超・UEFI / BIOS・読み書き編集対応）。
+- **マルチモード USB 複合マトリクス** — 1 本のケーブルで **Ventoy + NCM + ADB** や **Ventoy + RNDIS + ADB + トラックパッド** など複数機能を同時有効化。NCM・RNDIS・ADB・MTP・高精度タッチパッドを仮想ドライブを保ったまま個別に ON/OFF できます。
 - **任意フォルダの仮想 USB ドライブ化（読み書き対応）** — 端末内の任意フォルダをゼロコピーで **exFAT**（4 GB 超対応）または **FAT32** の仮想 USB メモリとして公開。PC からの書き込みをフォルダへ自動反映でき、Windows・macOS Finder・Linux・BIOS・UEFI でそのまま認識されます。
 - **ゼロコピー ISO＆マルチ LUN マウント** — Windows・Linux・WinPE の生 ISO を仮想 FAT32・DVD-ROM・生ディスクとして最大 8 LUN までマウント可能。端末上で空イメージの作成もできます。
-- **1000 Hz Windows / Mac トラックパッド＆フルキーボード** — **Windows 高精度タッチパッド**、**Apple Magic Trackpad 2**（macOS ジェスチャ・慣性スクロール対応）、汎用 BIOS マウスに加え、スティッキー修飾キー付きの **F1〜F12** キーボードを備えます。
-- **USB モード＆充電制御** — 充電のみ・MTP・PTP・RNDIS・macOS ドライバ不要の NCM をワンタップ切替。長時間接続時の充電一時停止やクイック設定タイルにも対応します。
-- **約 1.5 MB の単一 APK** — KernelSU / Magisk モジュール不要、再起動不要。英語・簡体字中国語・繁体字中国語・日本語・韓国語の 5 言語に対応。
+- **1000 Hz Windows / Mac トラックパッド＆フルキーボード** — **Windows 高精度タッチパッド**、**Apple Magic Trackpad 2**（macOS ジェスチャ・慣性スクロール対応）、汎用 BIOS マウスに加え、全モードでの**タップクリック**（1 本指左クリック・2 本指右クリック・タップドラッグ）、**Xiaomi HyperOS / MIUI 3 本指スクリーンショット自動抑止**、スティッキー修飾キー付き **F1〜F12** キーボードを備えます。
+- **VPN 共有対応の独自高速 USB ネットワーク（NCM / RNDIS）** — Android 標準 `TetheringManager` や不具合のある Qualcomm `gsi.rndis` に依存せず、ゼロコピー `ncm.gp0`（SuperSpeed・`WINNCM` ドライバ不要）と Go FunctionFS + **`veth + PACKET_MMAP` / 16 並列 Linux AIO** を搭載。独立 Go DHCPv4（`192.168.177.0/24`）と動的ポリシールーティングにより、端末上の VPN 経由通信を自動共有します。
+- **USB-C ロール制御・iPadOS 安定化・充電保護** — USB-C DRP ホスト反転の防止と自動復旧に加え、手動での**データロール（自動 / デバイス / ホスト）**・**電源ロール（受電 / 給電）** 切替、充電一時停止、クイック設定タイルに対応します。
+- **約 1.8 MB の単一 APK** — KernelSU / Magisk モジュール不要、再起動不要。英語・簡体字中国語・繁体字中国語・日本語・韓国語の 5 言語に対応。
 
 ## クイックスタート
 

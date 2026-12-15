@@ -197,6 +197,19 @@ func (o *SparseBlockOverlay) ReadAt(dst []byte, off int64) (int, error) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 
+	// Fast path: when no CoW pages or rebinds exist, forward straight to base backend
+	// with zero per-4KiB map lookup overhead.
+	if len(o.pages) == 0 && len(o.rebinds) == 0 {
+		n, err := o.base.ReadAt(dst, off)
+		if err != nil {
+			return n, err
+		}
+		if n < len(dst) {
+			clear(dst[n:])
+		}
+		return len(dst), nil
+	}
+
 	done := 0
 	for done < len(dst) {
 		cur := off + int64(done)
@@ -276,6 +289,70 @@ func (o *SparseBlockOverlay) WriteAt(src []byte, off int64) (int, error) {
 		}
 		pageIdx := cur / cowPageSize
 		inPage := int(cur % cowPageSize)
+
+		// Batch fast path 1: contiguous run of >= 2 new full 4 KiB pages into a single pwrite syscall
+		if inPage == 0 && len(src)-done >= cowPageSize && len(o.freeSlot) == 0 {
+			maxPages := (len(src) - done) / cowPageSize
+			if remTotal := int((total - cur) / cowPageSize); remTotal < maxPages {
+				maxPages = remTotal
+			}
+			runPages := 0
+			for runPages < maxPages {
+				if _, exists := o.pages[pageIdx+int64(runPages)]; exists {
+					break
+				}
+				runPages++
+			}
+			if runPages >= 2 {
+				runBytes := runPages * cowPageSize
+				baseSlot := o.nextSlot
+				if _, err := o.cowFile.WriteAt(src[done:done+runBytes], baseSlot); err != nil {
+					return done, err
+				}
+				o.nextSlot += int64(runBytes)
+				for i := 0; i < runPages; i++ {
+					o.pages[pageIdx+int64(i)] = cowPageMeta{
+						slotOff:  baseSlot + int64(i)*cowPageSize,
+						writeSeq: seq,
+					}
+				}
+				done += runBytes
+				continue
+			}
+		}
+
+		// Batch fast path 2: contiguous run of >= 2 existing full 4 KiB pages stored contiguously in CoW file
+		if inPage == 0 && len(src)-done >= cowPageSize {
+			if firstMeta, exists := o.pages[pageIdx]; exists {
+				maxPages := (len(src) - done) / cowPageSize
+				if remTotal := int((total - cur) / cowPageSize); remTotal < maxPages {
+					maxPages = remTotal
+				}
+				runPages := 1
+				for runPages < maxPages {
+					m, ok := o.pages[pageIdx+int64(runPages)]
+					if !ok || m.slotOff != firstMeta.slotOff+int64(runPages)*cowPageSize {
+						break
+					}
+					runPages++
+				}
+				if runPages >= 2 {
+					runBytes := runPages * cowPageSize
+					if _, err := o.cowFile.WriteAt(src[done:done+runBytes], firstMeta.slotOff); err != nil {
+						return done, err
+					}
+					for i := 0; i < runPages; i++ {
+						p := pageIdx + int64(i)
+						m := o.pages[p]
+						m.writeSeq = seq
+						o.pages[p] = m
+					}
+					done += runBytes
+					continue
+				}
+			}
+		}
+
 		chunk := cowPageSize - inPage
 		if rem := len(src) - done; chunk > rem {
 			chunk = rem

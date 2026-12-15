@@ -2,7 +2,7 @@
 
 # GhostPort
 
-**一个约 1.5 MB 的独立 APK，把已 Root 的安卓手机变成虚拟 Ventoy 启动盘、零拷贝虚拟 exFAT/FAT32 移动硬盘，以及 1000 Hz Windows/Mac 触控板与全功能键盘。**
+**一个约 1.8 MB 的独立 APK，把已 Root 的安卓手机变成 USB 3.0 虚拟 Ventoy 启动盘、零拷贝虚拟移动硬盘、自研可走手机 VPN 的 USB 网卡（NCM/RNDIS），以及 1000 Hz Windows/Mac 触控板与全功能键盘。**
 
 <p>
   <a href="README.md">English</a> ·
@@ -53,13 +53,14 @@
 
 ## 核心功能
 
-- **虚拟 Ventoy 模式（支持只读 / 可写）** — 指向手机里的 ISO 文件夹，插上电脑直接进入 Ventoy 菜单选择启动系统，无需复制或解压 ISO，支持大于 4 GB 镜像及 UEFI / BIOS 双启；开启可选**可写模式**后可直接在电脑端拖入新 ISO 或编辑 `ventoy.json`。
-- **多模式 USB 任意组合** — 一根数据线同时开启多种 USB 角色，例如 **Ventoy + NCM + ADB**、**exFAT 读写盘 + ADB + 触控板** 等。NCM、RNDIS、ADB、MTP 与精确式触控板均可独立叠加或关闭，互不打断。
+- **USB 3.0 高速虚拟存储与虚拟 Ventoy（只读 / 可写）** — 默认开启 **USB 3.0 SuperSpeed（`bMaxBurst=15`）**，配合分片预读与批量线程亲和调度，速度达 ~270–290 MB/s（贴平内核零拷贝极限），纯 BIOS 模式下自动回退 USB 2.0 兼容。指向手机里的 ISO 文件夹即可在开机菜单选系统，无需复制解压，支持 >4 GB 镜像及 UEFI / BIOS 双启，支持**可写模式**直接从电脑拖入新 ISO 或编辑 `ventoy.json`。
+- **多模式 USB 任意组合** — 一根数据线同时开启多种 USB 角色，例如 **Ventoy + NCM + ADB**、**Ventoy + RNDIS + ADB + 触控板** 或 **exFAT 读写盘 + ADB + 触控板**。NCM、RNDIS、ADB、MTP 与精确式触控板均可独立叠加或关闭，互不打断。
 - **任意文件夹映射为可读写虚拟 U 盘** — 零拷贝将手机任意文件夹直接映射为标准 **exFAT**（支持 >4 GB 大文件）或 **FAT32** 虚拟磁盘，支持只读或**可写实时同步落盘**，Windows 分配真实盘符、macOS 访达免驱直挂、Linux / BIOS / UEFI 通用识别。
 - **零拷贝 ISO 与多 LUN 挂载** — 直接挂载原始 Windows、Linux 与 WinPE 镜像为虚拟 FAT32 启动盘、DVD-ROM 光驱或原始硬盘（最多 8 个 LUN），内置手机端空白镜像创建。
-- **1000 Hz Windows / Mac 触控板与全键盘** — 原生模拟 **Windows 精确式触控板**、**Apple 妙控板 2**（支持 macOS 原生手势与双指惯性滚动）以及 BIOS 通用键鼠，配备完整 **F1–F12** 功能键与粘滞修饰键。
-- **全模式 USB 与供电控制** — 一键切换仅充电、MTP、PTP、RNDIS 与 macOS 免驱 NCM 网卡，支持插线停充保护电池与下拉快捷磁贴。
-- **约 1.5 MB 独立单文件 APK** — 无需刷入 KernelSU / Magisk 模块，无需重启。内置英文、简体中文、繁体中文、日文、韩文 5 种语言。
+- **1000 Hz Windows / Mac 触控板与全键盘** — 原生模拟 **Windows 精确式触控板**、**Apple 妙控板 2**（macOS 原生手势与双指惯性滚动）以及 BIOS 通用键鼠，全面支持**轻触点击**（单指左键、双指右键、轻点拖拽）与**小米 HyperOS / MIUI 触控板三指截屏自动屏蔽**，配备完整 **F1–F12** 功能键与粘滞修饰键。
+- **自研高速 USB 网卡（NCM / RNDIS）与自动 VPN 共享** — 完全摆脱 Android 系统 `TetheringManager` 与高通 `gsi.rndis` 缺陷：NCM 主通道采用零拷贝内核 `ncm.gp0`（SuperSpeed + `WINNCM` 免驱），RNDIS / 兜底通道采用纯 Go FunctionFS + **`veth + AF_PACKET PACKET_MMAP`** 与 **16 深度 Linux AIO**。内置独立 Go DHCPv4 服务（`192.168.177.0/24`）和策略路由（`table 177` + TCPMSS），自动让电脑经手机当前 VPN 代理上网并无缝回退 Wi-Fi/蜂窝网络。
+- **USB-C 主从角色控制、iPadOS 稳定与供电保护** — 内置 USB-C DRP 防翻转与自动恢复机制，支持手动切换 **USB 数据角色（自动 / 从设备 / 主机）** 与 **供电角色（受电 / 供电）**，一键切换充电、MTP、PTP、RNDIS 与 NCM，支持插线停充保护电池与下拉快捷磁贴。
+- **约 1.8 MB 独立单文件 APK** — 无需刷入 KernelSU / Magisk 模块，无需重启。内置英文、简体中文、繁体中文、日文、韩文 5 种语言。
 
 ## 快速上手
 

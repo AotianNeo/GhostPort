@@ -123,9 +123,9 @@
     <string name="input_mode_ptp">Win 高精度パッド</string>
     <string name="input_mode_apple">Apple パッド</string>
     <string name="input_mode_mouse">汎用マウス</string>
-    <string name="input_hint_ptp">1000 Hz Windows 高精度パッド · 1本指移動 · 2本指スクロール/右クリック · 3/4本指ジェスチャー</string>
-    <string name="input_hint_apple">1000 Hz Apple Magic Trackpad · ネイティブ macOS ジェスチャーと慣性スクロール</string>
-    <string name="input_hint_mouse">汎用 HID マウス · 1本指移動 · タップで左クリック · 2本指タップで右クリック · 2本指スクロール</string>
+    <string name="input_hint_ptp">1000 Hz Windows 高精度パッド · タップ左クリック · 2本指右クリック · ダブルタップドラッグ · 多指ジェスチャー</string>
+    <string name="input_hint_apple">1000 Hz Apple パッド · タップ左クリック · 2本指右クリック · ダブルタップドラッグ · ネイティブジェスチャー</string>
+    <string name="input_hint_mouse">汎用 HID マウス · タップ左クリック · 2本指右クリック · 3本指中クリック · ダブルタップドラッグ · 2本指スクロール</string>
     <string name="input_hint_disabled">上で仮想入力を有効にすると、この画面を 1000 Hz USB トラックパッドとして使えます</string>
     <string name="input_dragging_hint">ドラッグ中 · 指を離すと解除</string>
     <string name="input_btn_left">左クリック</string>
@@ -210,4 +210,17 @@
     <string name="sys_mode_adb">ADB デバッグ</string>
     <string name="sys_combo_desc">仮想 Ventoy / 仮想ドライブと NCM・RNDIS・ADB・MTP を同時利用（「充電のみ」で解除）</string>
     <string name="status_adb">ADB デバッグ</string>
+    <string name="sys_role_title">USB-C 役割切替 (Host / Guest)</string>
+    <string name="sys_role_desc">「自動」は仮想ドライブと NCM を iPad の Host 反転から保護します。「Host」切替時は周辺機能を安全に解除します</string>
+    <string name="sys_role_auto">自動</string>
+    <string name="sys_role_guest">Guest (端末)</string>
+    <string name="sys_role_host">Host (OTG)</string>
+    <string name="sys_power_sink">受電 (Sink)</string>
+    <string name="sys_power_source">給電 (Source)</string>
+    <string name="sys_role_live_guest">Guest</string>
+    <string name="sys_role_live_host">Host</string>
+    <string name="sys_role_live_unknown">未接続</string>
+    <string name="sys_power_live_sink">受電</string>
+    <string name="sys_power_live_source">給電</string>
+    <string name="toast_switching_role">USB-C 役割を切替中…</string>
 </resources>

@@ -58,7 +58,7 @@ func buildNcmFfsDescriptors() []byte {
 	ssNotify := []byte{7, 0x05, 0x81, 0x03, 16, 0, 9}
 	ssNotifyComp := []byte{6, 0x30, 0, 0, 16, 0}
 	ssIn := []byte{7, 0x05, 0x82, 0x02, 0x00, 0x04, 0}
-	ssBulkComp := []byte{6, 0x30, 4, 0, 0, 0}
+	ssBulkComp := []byte{6, 0x30, 15, 0, 0, 0} // bMaxBurst=15 (16 KiB SuperSpeed bursts)
 	ssOut := []byte{7, 0x05, 0x03, 0x02, 0x00, 0x04, 0}
 
 	buildSpeedBlock := func(notify, notifyComp, inEp, inComp, outEp, outComp []byte) ([]byte, uint32) {

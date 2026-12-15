@@ -123,9 +123,9 @@
     <string name="input_mode_ptp">Win 精确触控板</string>
     <string name="input_mode_apple">Apple 触控板</string>
     <string name="input_mode_mouse">通用鼠标</string>
-    <string name="input_hint_ptp">1000 Hz Windows 精确触控 · 单指移动 · 双指滚动/右键 · 三四指手势</string>
-    <string name="input_hint_apple">1000 Hz Apple 妙控板协议 · 原生 macOS 多指手势与惯性滚动</string>
-    <string name="input_hint_mouse">通用 HID 鼠标 · 单指移动 · 轻点左键 · 双指轻点右键 · 双指滚动</string>
+    <string name="input_hint_ptp">1000 Hz Windows 精确触控 · 轻点左键 · 双指轻点右键 · 双击拖拽 · 三四指手势</string>
+    <string name="input_hint_apple">1000 Hz Apple 妙控板 · 轻点左键 · 双指轻点右键 · 双击拖拽 · 原生多指手势</string>
+    <string name="input_hint_mouse">通用 HID 鼠标 · 轻点左键 · 双指右键 · 三指中键 · 双击拖拽 · 双指滚动</string>
     <string name="input_hint_disabled">点击上方开启触控键鼠，将屏幕变为 1000 Hz 高刷 USB 触控板</string>
     <string name="input_dragging_hint">拖拽中 · 抬起手指松开</string>
     <string name="input_btn_left">左键</string>
@@ -210,4 +210,17 @@
     <string name="sys_mode_adb">ADB 调试</string>
     <string name="sys_combo_desc">可与虚拟 Ventoy / 虚拟 U 盘自由叠加开启 NCM、RNDIS、ADB 与 MTP（点「仅充电」一键复位）</string>
     <string name="status_adb">ADB 调试</string>
+    <string name="sys_role_title">USB-C 主从角色</string>
+    <string name="sys_role_desc">「自动」保护虚拟盘与网络不被 iPad 翻成主控；手动切「主控」前会自动安全卸载虚拟盘与共享网络</string>
+    <string name="sys_role_auto">自动</string>
+    <string name="sys_role_guest">从设备 (Guest)</string>
+    <string name="sys_role_host">主控 (Host)</string>
+    <string name="sys_power_sink">受电 (Sink)</string>
+    <string name="sys_power_source">对外供电 (Source)</string>
+    <string name="sys_role_live_guest">从设备</string>
+    <string name="sys_role_live_host">主控</string>
+    <string name="sys_role_live_unknown">未连接</string>
+    <string name="sys_power_live_sink">受电</string>
+    <string name="sys_power_live_source">供电</string>
+    <string name="toast_switching_role">正在切换 USB-C 角色…</string>
 </resources>

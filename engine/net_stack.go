@@ -299,6 +299,10 @@ func buildDHCPv4Reply(req *dhcpPacket, replyType byte, cfg *netEngineConfig) []b
 	if replyType == dhcpMsgInform || (replyType == dhcpMsgAck && req.MsgType == dhcpMsgInform) {
 		copy(buf[12:16], req.CIAddr.To4())
 	} else if replyType != dhcpMsgNak {
+		// RFC 2131: preserve ciaddr during RENEWING/REBINDING ACK so strict clients (iPadOS/macOS) accept it
+		if replyType == dhcpMsgAck && req.CIAddr != nil && !req.CIAddr.IsUnspecified() && req.CIAddr.Equal(cfg.ClientIP) {
+			copy(buf[12:16], req.CIAddr.To4())
+		}
 		copy(buf[16:20], cfg.ClientIP.To4())
 	}
 	copy(buf[20:24], cfg.GatewayIP.To4())
@@ -330,11 +334,12 @@ func buildDHCPv4Reply(req *dhcpPacket, replyType byte, cfg *netEngineConfig) []b
 		}
 		if req.MsgType != dhcpMsgInform {
 			var u32 [4]byte
-			binary.BigEndian.PutUint32(u32[:], 3600)
+			// 24h lease for point-to-point USB links avoids unnecessary 30-min T1 churn on sleeping iPad/Mac hosts
+			binary.BigEndian.PutUint32(u32[:], 86400)
 			appendOpt(dhcpOptLeaseTime, u32[:]...)
-			binary.BigEndian.PutUint32(u32[:], 1800)
+			binary.BigEndian.PutUint32(u32[:], 43200)
 			appendOpt(dhcpOptRenewalTime, u32[:]...)
-			binary.BigEndian.PutUint32(u32[:], 3150)
+			binary.BigEndian.PutUint32(u32[:], 75600)
 			appendOpt(dhcpOptRebindTime, u32[:]...)
 		}
 	}
@@ -453,8 +458,18 @@ func (s *dhcpServer) serveLoop() {
 			continue
 		}
 		dst := &net.UDPAddr{IP: dstIP, Port: 68}
-		if _, werr := s.conn.WriteToUDP(reply, dst); werr != nil && s.cfg.Verbose {
-			log.Printf("[net-dhcp] reply to %s failed: %v", dst, werr)
+		if _, werr := s.conn.WriteToUDP(reply, dst); werr != nil {
+			// If unicast reply failed (e.g. stale ARP right after iPad/Mac USB resume), fall back to broadcast!
+			if !dstIP.Equal(net.IPv4bcast) {
+				bcastDst := &net.UDPAddr{IP: net.IPv4bcast, Port: 68}
+				if _, berr := s.conn.WriteToUDP(reply, bcastDst); berr != nil {
+					log.Printf("[net-dhcp] reply to %s (and broadcast fallback) failed: %v / %v", dst, werr, berr)
+				} else if s.cfg.Verbose {
+					log.Printf("[net-dhcp] unicast %s failed (%v); broadcast fallback succeeded", dst, werr)
+				}
+			} else {
+				log.Printf("[net-dhcp] reply to %s failed: %v", dst, werr)
+			}
 		} else if s.cfg.Verbose {
 			log.Printf("[net-dhcp] served reply type=%d -> %s (offer=%s)", reply[242], dst, s.cfg.ClientIP)
 		}
@@ -639,9 +654,10 @@ func detectActiveUpstream(followVPN bool, selfIface string) upstreamTarget {
 }
 
 type netRouter struct {
-	cfg     *netEngineConfig
-	mu      sync.Mutex
-	current upstreamTarget
+	cfg           *netEngineConfig
+	mu            sync.Mutex
+	current       upstreamTarget
+	lastAuditTick time.Time
 }
 
 func newNetRouter(cfg *netEngineConfig) *netRouter {
@@ -680,11 +696,65 @@ func (r *netRouter) SetupBaseRules() {
 }
 
 func (r *netRouter) SyncUpstream() upstreamTarget {
+	return r.syncUpstream(false)
+}
+
+func (r *netRouter) ForceReapply() upstreamTarget {
+	return r.syncUpstream(true)
+}
+
+// isRoutingIntact checks whether ip_forward, policy rules, table 177 default route,
+// and iptables jump rules are still alive (Android netd / VPN tun0 rebuild / USB suspend
+// can silently flush table 177 or reset ip_forward while keeping the same interface name!).
+func (r *netRouter) isRoutingIntact(target upstreamTarget) bool {
+	if fwd, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); err != nil || strings.TrimSpace(string(fwd)) != "1" {
+		return false
+	}
+	rules, err := ipCmd("-4", "rule", "show")
+	if err != nil || !strings.Contains(rules, netRulePrefReturn+":") || !strings.Contains(rules, netRulePrefUpstream+":") {
+		return false
+	}
+	if target.Iface != "" {
+		tbl, err := ipCmd("-4", "route", "show", "table", netPolicyTableID)
+		if err != nil || !strings.Contains(tbl, "default ") || !strings.Contains(tbl, target.Iface) {
+			return false
+		}
+		if _, err := iptCmd("-t", "nat", "-C", "POSTROUTING", "-j", netIptChainNat); err != nil {
+			return false
+		}
+		if _, err := iptCmd("-C", "FORWARD", "-j", netIptChainFwd); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *netRouter) syncUpstream(force bool) upstreamTarget {
 	target := detectActiveUpstream(r.cfg.FollowVPN, r.cfg.Iface)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if target == r.current {
-		return target
+
+	now := time.Now()
+	needHeal := false
+	if !force && target == r.current {
+		// Audit rules/routes every 6s even when upstream name is unchanged (catches silent tun0 rebuild & netd flush)
+		if now.Sub(r.lastAuditTick) < 6*time.Second {
+			return target
+		}
+		r.lastAuditTick = now
+		if r.isRoutingIntact(target) {
+			return target
+		}
+		needHeal = true
+		log.Printf("[net-route] detected dropped kernel route/iptables/ip_forward for %s; self-healing!", target.Iface)
+	}
+	r.lastAuditTick = now
+
+	if force || needHeal {
+		_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644)
+		_ = os.WriteFile("/proc/sys/net/ipv4/conf/all/rp_filter", []byte("0\n"), 0644)
+		_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+r.cfg.Iface+"/rp_filter", []byte("0\n"), 0644)
+		r.SetupBaseRules()
 	}
 
 	_, _ = iptCmd("-t", "nat", "-F", netIptChainNat)
@@ -706,8 +776,13 @@ func (r *netRouter) SyncUpstream() upstreamTarget {
 		// Clamp TCP MSS on both directions so VPN tunnels (MTU 1280-1420) never stall TLS/HTTPS handshakes!
 		_, _ = iptCmd("-t", "mangle", "-A", netIptChainMss, "-i", r.cfg.Iface, "-o", target.Iface, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
 		_, _ = iptCmd("-t", "mangle", "-A", netIptChainMss, "-i", target.Iface, "-o", r.cfg.Iface, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
-		log.Printf("[net-route] upstream switched -> dev=%s gw=%q viaVPN=%v (table %s)",
-			target.Iface, target.Gateway, target.ViaVPN, netPolicyTableID)
+		if needHeal {
+			log.Printf("[net-route] self-healed upstream -> dev=%s gw=%q viaVPN=%v (table %s)",
+				target.Iface, target.Gateway, target.ViaVPN, netPolicyTableID)
+		} else {
+			log.Printf("[net-route] upstream switched -> dev=%s gw=%q viaVPN=%v (table %s)",
+				target.Iface, target.Gateway, target.ViaVPN, netPolicyTableID)
+		}
 	} else if r.current.Iface != "" {
 		log.Printf("[net-route] no active upstream (local-only bridge %s remains active)", r.cfg.SubnetCIDR)
 	}

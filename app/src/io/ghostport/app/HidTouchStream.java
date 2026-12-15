@@ -55,6 +55,7 @@ public final class HidTouchStream {
     // Pre-allocated zero-GC ring buffer for 36-byte precision touch frames
     private final byte[][] mRing = new byte[RING_CAP][FRAME_SIZE];
     private final boolean[] mRingCritical = new boolean[RING_CAP];
+    private final int[] mRingDelayBeforeMs = new int[RING_CAP];
     private int mRingHead = 0;
     private int mRingCount = 0;
     private int mLastScanTime = -1;
@@ -142,7 +143,29 @@ public final class HidTouchStream {
             int[] ys,
             long eventTimeMs,
             boolean critical) {
+        sendTouchFrameDelayed(buttons, contactCount, ids, tipsDown, confidences,
+                pressures, xs, ys, eventTimeMs, critical, 0);
+    }
+
+    /**
+     * Enqueue a 5-finger Precision/Apple touch frame (port 22293) with an optional FIFO pre-send delay
+     * (in milliseconds, clamped to 0..200) so atomic clickpad press/release sequences execute on the
+     * background writer thread in exact chronological order without blocking the Android UI thread.
+     */
+    public void sendTouchFrameDelayed(
+            int buttons,
+            int contactCount,
+            int[] ids,
+            boolean[] tipsDown,
+            boolean[] confidences,
+            int[] pressures,
+            int[] xs,
+            int[] ys,
+            long eventTimeMs,
+            boolean critical,
+            int delayBeforeMs) {
         int cnt = Math.max(0, Math.min(5, contactCount));
+        int clampedDelay = Math.max(0, Math.min(200, delayBeforeMs));
         synchronized (mLock) {
             if (mClosed || mTargetPort != PORT_PRECISION) return;
             mButtons = buttons & 0x07;
@@ -176,6 +199,7 @@ public final class HidTouchStream {
 
             byte[] buf = mRing[slotIdx];
             mRingCritical[slotIdx] = critical;
+            mRingDelayBeforeMs[slotIdx] = clampedDelay;
 
             buf[0] = FRAME_TYPE_TOUCH;
             buf[1] = (byte) (buttons & 0x07);
@@ -238,6 +262,7 @@ public final class HidTouchStream {
             int nxt = (mRingHead + i + 1) % RING_CAP;
             mRing[cur] = mRing[nxt];
             mRingCritical[cur] = mRingCritical[nxt];
+            mRingDelayBeforeMs[cur] = mRingDelayBeforeMs[nxt];
         }
         int tail = (mRingHead + mRingCount - 1) % RING_CAP;
         mRing[tail] = freedBuf;
@@ -379,6 +404,7 @@ public final class HidTouchStream {
         while (!mClosed) {
             int port;
             boolean hasTouch = false;
+            int touchDelayMs = 0;
             boolean releaseAll;
             int dx, dy, wheel, buttons, clickMask;
             boolean btnDirty;
@@ -410,6 +436,8 @@ public final class HidTouchStream {
                     btnDirty = false;
                 } else if (mRingCount > 0 && port == PORT_PRECISION) {
                     System.arraycopy(mRing[mRingHead], 0, touchCopy, 0, FRAME_SIZE);
+                    touchDelayMs = mRingDelayBeforeMs[mRingHead];
+                    mRingDelayBeforeMs[mRingHead] = 0;
                     mRingHead = (mRingHead + 1) % RING_CAP;
                     mRingCount--;
                     hasTouch = true;
@@ -441,6 +469,27 @@ public final class HidTouchStream {
 
             if (!hasTouch && !releaseAll && dx == 0 && dy == 0 && wheel == 0 && !btnDirty && clickMask == 0) {
                 continue;
+            }
+
+            if (hasTouch && touchDelayMs > 0) {
+                long deadlineNs = System.nanoTime() + touchDelayMs * 1_000_000L;
+                boolean aborted = false;
+                synchronized (mLock) {
+                    while (!mClosed && !mPendingReleaseAll && mTargetPort == port) {
+                        long remMs = (deadlineNs - System.nanoTime() + 999_999L) / 1_000_000L;
+                        if (remMs <= 0L) break;
+                        try {
+                            mLock.wait(remMs);
+                        } catch (InterruptedException ie) {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    if (mClosed || mPendingReleaseAll || mTargetPort != port) {
+                        aborted = true;
+                    }
+                }
+                if (aborted) continue;
             }
 
             if (!ensureConnected(port)) {

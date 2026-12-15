@@ -131,7 +131,7 @@ func buildDescriptors() []byte {
 	hsOut := []byte{7, 5, 0x02, 0x02, 0x00, 0x02, 0}
 
 	ssIn := []byte{7, 5, 0x81, 0x02, 0x00, 0x04, 0}
-	ssComp := []byte{6, 0x30, 0, 0, 0, 0}
+	ssComp := []byte{6, 0x30, 15, 0, 0, 0} // bMaxBurst=15 (16 KiB SuperSpeed bursts)
 	ssOut := []byte{7, 5, 0x02, 0x02, 0x00, 0x04, 0}
 
 	var body []byte
@@ -178,6 +178,25 @@ func buildStrings() []byte {
 
 func writeBulkAll(fd int, buf []byte) error {
 	return writeBulkAllTracked(fd, buf, nil)
+}
+
+func writeBulkAllPinned(fd int, buf []byte) error {
+	if len(buf) == 0 {
+		_, err := rawBulkWritePinned(fd, nil)
+		return err
+	}
+	off := 0
+	for off < len(buf) {
+		n, err := rawBulkWritePinned(fd, buf[off:])
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		off += n
+	}
+	return nil
 }
 
 func writeBulkAllTracked(fd int, buf []byte, activeTid *atomic.Int32) error {
