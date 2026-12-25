@@ -65,6 +65,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * GhostPort v1.0.0 (UsbCtl) — Unified USB Mode, Virtual Drive & 3-Mode Precision HID Controller
@@ -151,6 +152,9 @@ public final class UsbCtl {
 
     private static final String MCA_INPUT_SUSPEND = "/sys/devices/platform/soc/soc:mca_charge_interface/input_suspend";
     private static final String MCA_SUSPEND_STATUS = "/sys/devices/platform/soc/soc:mca_charge_interface/suspend_status";
+    private static final String MCA_DEBUGFS_MNT = "/data/adb/ghostport/.dbg";
+    private static final AtomicLong sMcaBoostGen = new AtomicLong(0);
+    private volatile boolean mMcaCurrentBoosted = false;
 
     private static final String USB_GADGET_AIDL = "android.hardware.usb.gadget.IUsbGadget/default";
     private static final String HAL_PROC_NAME = "android.hardware.usb.gadget-service.qti";
@@ -1413,6 +1417,11 @@ public final class UsbCtl {
             }
         }
 
+        // Clear Xiaomi MCA SDP current boost immediately if USB VBUS goes offline (e.g. cable unplugged)
+        if (mMcaCurrentBoosted && !"1".equals(readTrim("/sys/class/power_supply/usb/online"))) {
+            clearMcaMaxUsbCurrent();
+        }
+
         // 2. Track physical cable disconnect to reset popup latch cleanly
         if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive && !mTransitioning && SystemClock.elapsedRealtime() >= mSuppressPopupUntil) {
             if (!isPhysicalDeviceCableConnected()) {
@@ -2301,10 +2310,10 @@ public final class UsbCtl {
                     writeSilent(GADGET_DIR + "/bDeviceProtocol", "0x00");
                     writeSilent(GADGET_DIR + "/idVendor", "0x0525");
                     writeSilent(GADGET_DIR + "/idProduct", pidStr);
-                    // Declare Self-Powered (0xC0) + 100mA so battery-powered USB-C hosts (iPadOS!) never
-                    // trip over-current protection or initiate PD DR_Swap/PR_Swap to flip the phone into Host!
-                    writeSilent(CONFIG_DIR + "/MaxPower", "100");
-                    writeSilent(CONFIG_DIR + "/bmAttributes", "0xC0");
+                    // Request full USB bus power (900mA for SuperSpeed, 500mA for High-Speed) with Bus-Powered (0x80)
+                    // so PC hosts & Qualcomm USB PHY negotiate maximum standard USB current instead of throttling to 100mA.
+                    writeSilent(CONFIG_DIR + "/MaxPower", superSpeed ? "900" : "500");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
                     lockTypeCDevicePreference();
                     writeSilent(CONFIG_DIR + "/strings/0x409/configuration", cfgStr);
                     writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
@@ -2361,6 +2370,7 @@ public final class UsbCtl {
                 log("Virtual drives active on UDC=" + readTrim(GADGET_DIR + "/UDC")
                         + " (strategy=" + strategy + ", speed=" + mUsbSpeed + ", engine=" + mActiveEngine
                         + ", hidMode=" + (keepHid ? stackedHidMode : "none") + ", count=" + specs.size() + ")");
+                scheduleMcaMaxUsbCurrent("ss".equals(normSpeed));
             } catch (Throwable t) {
                 log("mountLunsInternal error: " + t);
                 stopFfsStorageEngine(true);
@@ -2798,9 +2808,10 @@ public final class UsbCtl {
 
                     writeSilent(GADGET_DIR + "/idVendor", "0x0525");
                     writeSilent(GADGET_DIR + "/idProduct", pidStr);
-                    // Self-Powered (0xC0) + 100mA: critical for iPadOS USB-C stability (prevents host over-current & PD role swap)
-                    writeSilent(CONFIG_DIR + "/MaxPower", "100");
-                    writeSilent(CONFIG_DIR + "/bmAttributes", "0xC0");
+                    // Request full USB bus power (900mA for SuperSpeed, 500mA for High-Speed) with Bus-Powered (0x80)
+                    // so PC hosts & Qualcomm USB PHY negotiate maximum standard USB current (pureApple keeps 100mA/0xC0 for iPadOS).
+                    writeSilent(CONFIG_DIR + "/MaxPower", superSpeed ? "900" : "500");
+                    writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
                     lockTypeCDevicePreference();
                     String productStr = "GhostPort " + String.join("+", nameParts);
                     writeSilent(GADGET_DIR + "/strings/0x409/manufacturer", "GhostPort");
@@ -2879,6 +2890,11 @@ public final class UsbCtl {
                         + (hasNet ? (" backend=" + mNetBackend + " iface=" + mNetIface + " gw=" + GP_NET_GATEWAY) : "")
                         + ", adb=" + adbOn + ", mtp=" + mtpOn + ", hid=" + hidMode + ", speed=" + effectiveSpeed
                         + ", links=" + listConfigFunctionTargets() + "]");
+                if (pureApple) {
+                    clearMcaMaxUsbCurrent();
+                } else {
+                    scheduleMcaMaxUsbCurrent(!"hs".equals(normSpeed));
+                }
             } catch (Throwable t) {
                 log("applyCompositeGadgetLocked error: " + t);
                 stopFfsStorageEngine(true);
@@ -3036,6 +3052,7 @@ public final class UsbCtl {
         writeSilent(CONFIG_DIR + "/MaxPower", "900");
         writeSilent(CONFIG_DIR + "/bmAttributes", "0x80");
         writeSilent(CONFIG_DIR + "/strings/0x409/configuration", "android");
+        clearMcaMaxUsbCurrent();
     }
 
     private void clearAllLuns() {
@@ -4575,6 +4592,9 @@ public final class UsbCtl {
     // ==================== Charging Suspend Control ====================
 
     private void setChargeSuspended(boolean suspend) {
+        if (suspend) {
+            clearMcaMaxUsbCurrent();
+        }
         String val = suspend ? "1" : "0";
         if (new File(MCA_INPUT_SUSPEND).exists()) {
             writeFileStrict(MCA_INPUT_SUSPEND, "ghostport buck " + val);
@@ -4611,6 +4631,97 @@ public final class UsbCtl {
             }
         }
         return false;
+    }
+
+    // ==================== Xiaomi MCA SDP Max-Current Boost ====================
+
+    private File resolveMcaVotableDir() {
+        File sysDbg = new File("/sys/kernel/debug/business-votable");
+        if (sysDbg.isDirectory()) return sysDbg;
+        File localDbg = new File(MCA_DEBUGFS_MNT + "/business-votable");
+        if (localDbg.isDirectory()) return localDbg;
+        try {
+            File mnt = new File(MCA_DEBUGFS_MNT);
+            if (!mnt.isDirectory()) mnt.mkdirs();
+            Process p = new ProcessBuilder("mount", "-t", "debugfs", "none", MCA_DEBUGFS_MNT)
+                    .redirectErrorStream(true).start();
+            p.waitFor();
+        } catch (Throwable ignored) {}
+        return localDbg.isDirectory() ? localDbg : null;
+    }
+
+    private void scheduleMcaMaxUsbCurrent(final boolean superSpeed) {
+        final long gen = sMcaBoostGen.incrementAndGet();
+        Thread t = new Thread(() -> {
+            try {
+                // Wait for USB host enumeration and charger type detection to settle
+                Thread.sleep(1500L);
+                if (sMcaBoostGen.get() != gen) return;
+                if (isChargeSuspended()) return;
+                if (!"1".equals(readTrim("/sys/class/power_supply/usb/online"))) return;
+                // Only boost ordinary PC SDP ports; never interfere with PD / QC / DCP / Mi-Turbo adapters
+                String realType = readTrim("/sys/class/qcom-battery/real_type");
+                if (!"SDP".equalsIgnoreCase(realType)) return;
+
+                File votableDir = resolveMcaVotableDir();
+                if (votableDir == null) return;
+                File buck5vIn = new File(votableDir, "buck_5v_in");
+                File buck5vIch = new File(votableDir, "buck_5v_ich");
+                if (!buck5vIn.isDirectory() || !buck5vIch.isDirectory()) return;
+
+                int targetInMa = superSpeed ? 1500 : 900;
+                int targetIchMa = superSpeed ? 2000 : 1200;
+                writeSilent(buck5vIn.getAbsolutePath() + "/force_val", String.valueOf(targetInMa));
+                writeSilent(buck5vIn.getAbsolutePath() + "/force_active", "1");
+                writeSilent(buck5vIch.getAbsolutePath() + "/force_val", String.valueOf(targetIchMa));
+                writeSilent(buck5vIch.getAbsolutePath() + "/force_active", "1");
+                mMcaCurrentBoosted = true;
+
+                // VBUS droop safety check: if PC port droops below 4.6V, step back to safe USB 3.0 / 2.0 level
+                Thread.sleep(2500L);
+                if (sMcaBoostGen.get() != gen) return;
+                long vbusUv = parseLongOrZero(readTrim("/sys/class/power_supply/usb/voltage_now"));
+                if (vbusUv > 0L && vbusUv < 4600000L) {
+                    int safeInMa = superSpeed ? 900 : 500;
+                    int safeIchMa = superSpeed ? 1200 : 500;
+                    writeSilent(buck5vIn.getAbsolutePath() + "/force_val", String.valueOf(safeInMa));
+                    writeSilent(buck5vIn.getAbsolutePath() + "/force_active", "1");
+                    writeSilent(buck5vIch.getAbsolutePath() + "/force_val", String.valueOf(safeIchMa));
+                    writeSilent(buck5vIch.getAbsolutePath() + "/force_active", "1");
+                    log("MCA SDP current boost stepped down due to VBUS droop (" + (vbusUv / 1000L)
+                            + "mV): buck_5v_in=" + safeInMa + "mA, buck_5v_ich=" + safeIchMa + "mA");
+                } else {
+                    long ibusUa = parseLongOrZero(readTrim("/sys/class/power_supply/usb/current_now"));
+                    log("MCA SDP current boost active: buck_5v_in=" + targetInMa + "mA, buck_5v_ich=" + targetIchMa
+                            + "mA (vbus=" + (vbusUv / 1000L) + "mV, ibus=" + (ibusUa / 1000L) + "mA)");
+                }
+            } catch (Throwable err) {
+                log("scheduleMcaMaxUsbCurrent note: " + err);
+            }
+        }, "gp-mca-boost");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void clearMcaMaxUsbCurrent() {
+        sMcaBoostGen.incrementAndGet();
+        if (!mMcaCurrentBoosted) return;
+        mMcaCurrentBoosted = false;
+        for (String base : new String[]{"/sys/kernel/debug/business-votable", MCA_DEBUGFS_MNT + "/business-votable"}) {
+            File inAct = new File(base + "/buck_5v_in/force_active");
+            File ichAct = new File(base + "/buck_5v_ich/force_active");
+            if (inAct.exists()) writeSilent(inAct.getAbsolutePath(), "0");
+            if (ichAct.exists()) writeSilent(ichAct.getAbsolutePath(), "0");
+        }
+    }
+
+    private static long parseLongOrZero(String s) {
+        if (s == null || s.isEmpty()) return 0L;
+        try {
+            return Long.parseLong(s.trim());
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
     }
 
     // ==================== Direct HAL & Framework Binder Helpers ====================
