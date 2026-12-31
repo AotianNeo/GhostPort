@@ -607,6 +607,10 @@ func startRndisFfsBridge(ffsDir string, netDev l2FastDev, verbose bool, onUSBAct
 		_ = syscall.Close(ep0Fd)
 		return nil, fmt.Errorf("write RNDIS FunctionFS strings: %w", err)
 	}
+	if err := setEp0NonBlock(ep0Fd); err != nil {
+		_ = syscall.Close(ep0Fd)
+		return nil, fmt.Errorf("set O_NONBLOCK on %s: %w", ep0Path, err)
+	}
 
 	b := &rndisFfsBridge{
 		ffsDir: ffsDir,
@@ -683,7 +687,7 @@ func (b *rndisFfsBridge) runEp0Loop() {
 	defer b.setUSBActive(false, "rndis_ep0_exit")
 	var ev [12]byte
 	for !b.stopping.Load() {
-		n, err := rawRead(b.ep0Fd, ev[:])
+		n, err := readEp0Event(b.ep0Fd, ev[:], &b.stopping)
 		if err != nil {
 			if b.stopping.Load() {
 				return
@@ -734,13 +738,13 @@ func (b *rndisFfsBridge) handleSetup(reqType, req byte, wLength uint16) {
 	if reqType == 0x21 && req == usbReqSendEncapCmd {
 		buf := make([]byte, wLength)
 		if wLength > 0 {
-			n, err := rawRead(b.ep0Fd, buf)
+			n, err := ep0SetupRead(b.ep0Fd, buf)
 			if err != nil {
 				return
 			}
 			buf = buf[:n]
 		} else {
-			_, _ = rawRead(b.ep0Fd, nil)
+			_, _ = ep0SetupRead(b.ep0Fd, nil)
 		}
 		if b.proto.HandleControl(buf) {
 			select {
@@ -756,7 +760,7 @@ func (b *rndisFfsBridge) handleSetup(reqType, req byte, wLength uint16) {
 		if int(wLength) < len(resp) {
 			resp = resp[:wLength]
 		}
-		_, _ = rawWrite(b.ep0Fd, resp)
+		_, _ = ep0SetupWrite(b.ep0Fd, resp)
 		return
 	}
 	stallEp0(b.ep0Fd, reqType)

@@ -443,7 +443,7 @@ func (h *hidEngine) runEp0Loop() {
 	defer h.wakeLock.SetActive(false, "hid_ep0_exit")
 	var evBuf [12]byte
 	for !h.stopping.Load() {
-		n, err := rawRead(h.ep0Fd, evBuf[:])
+		n, err := readEp0Event(h.ep0Fd, evBuf[:], &h.stopping)
 		if err != nil {
 			if h.stopping.Load() {
 				return
@@ -505,9 +505,9 @@ func (h *hidEngine) runEp0Loop() {
 func (h *hidEngine) stallEp0(reqType byte) {
 	var dummy [1]byte
 	if (reqType & 0x80) != 0 {
-		_, _ = rawRead(h.ep0Fd, dummy[:])
+		_, _ = ep0SetupRead(h.ep0Fd, dummy[:])
 	} else {
-		_, _ = rawWrite(h.ep0Fd, dummy[:])
+		_, _ = ep0SetupWrite(h.ep0Fd, dummy[:])
 	}
 }
 
@@ -516,7 +516,7 @@ func (h *hidEngine) writeEp0In(payload []byte, wLength uint16) {
 		payload = payload[:wLength]
 	}
 	// Single write syscall submits the entire EP0 Control-IN data stage in FunctionFS.
-	if _, err := rawWrite(h.ep0Fd, payload); err != nil && h.verbose {
+	if _, err := ep0SetupWrite(h.ep0Fd, payload); err != nil && h.verbose {
 		log.Printf("[hid-ep0] control IN write (%d bytes) error: %v", len(payload), err)
 	}
 }
@@ -577,14 +577,14 @@ func (h *hidEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint1
 			var data []byte
 			if wLength > 0 {
 				buf := make([]byte, wLength)
-				n, err := rawRead(h.ep0Fd, buf)
+				n, err := ep0SetupRead(h.ep0Fd, buf)
 				if err != nil {
 					log.Printf("[hid-ep0] SET_REPORT(type=%d id=0x%02x len=%d) read err: %v", reportType, reportID, wLength, err)
 					return
 				}
 				data = buf[:n]
 			} else {
-				_, _ = rawRead(h.ep0Fd, nil)
+				_, _ = ep0SetupRead(h.ep0Fd, nil)
 			}
 			ok := h.profile.HandleSetReport(reportType, reportID, data)
 			if h.verbose || reportType == hidReportTypeFeature {
@@ -595,7 +595,7 @@ func (h *hidEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint1
 			h.ctrlMu.Lock()
 			h.idleRate = byte(wValue >> 8)
 			h.ctrlMu.Unlock()
-			_, _ = rawRead(h.ep0Fd, nil)
+			_, _ = ep0SetupRead(h.ep0Fd, nil)
 			if h.verbose {
 				log.Printf("[hid-ep0] SET_IDLE(rate=%d id=0x%02x)", byte(wValue>>8), byte(wValue&0xFF))
 			}
@@ -604,7 +604,7 @@ func (h *hidEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint1
 			h.ctrlMu.Lock()
 			h.protocol = byte(wValue & 0xFF)
 			h.ctrlMu.Unlock()
-			_, _ = rawRead(h.ep0Fd, nil)
+			_, _ = ep0SetupRead(h.ep0Fd, nil)
 			if h.verbose {
 				log.Printf("[hid-ep0] SET_PROTOCOL(%d)", byte(wValue&0xFF))
 			}
@@ -816,6 +816,9 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 	strs := buildHidStrings(profile.InterfaceString())
 	if err := writeAll(ep0Fd, strs); err != nil {
 		log.Fatalf("write HID strings to ep0 (%d bytes): %v", len(strs), err)
+	}
+	if err := setEp0NonBlock(ep0Fd); err != nil {
+		log.Fatalf("set O_NONBLOCK on %s: %v", ep0Path, err)
 	}
 
 	// Do NOT open ep1 before FUNCTIONFS_ENABLE; close immediately on FUNCTIONFS_DISABLE/UNBIND

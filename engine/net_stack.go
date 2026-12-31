@@ -1151,9 +1151,9 @@ func parseFfsSetupEvent(ev []byte) (reqType, req byte, wValue, wIndex, wLength u
 func stallEp0(ep0Fd int, reqType byte) {
 	var dummy [1]byte
 	if (reqType & 0x80) != 0 {
-		_, _ = rawRead(ep0Fd, dummy[:])
+		_, _ = ep0SetupRead(ep0Fd, dummy[:])
 	} else {
-		_, _ = rawWrite(ep0Fd, dummy[:])
+		_, _ = ep0SetupWrite(ep0Fd, dummy[:])
 	}
 }
 

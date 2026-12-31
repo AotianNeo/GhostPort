@@ -254,6 +254,10 @@ func startNcmFfsBridge(ffsDir string, netDev l2FastDev, verbose bool, onUSBActiv
 		_ = syscall.Close(ep0Fd)
 		return nil, fmt.Errorf("write NCM FunctionFS strings: %w", err)
 	}
+	if err := setEp0NonBlock(ep0Fd); err != nil {
+		_ = syscall.Close(ep0Fd)
+		return nil, fmt.Errorf("set O_NONBLOCK on %s: %w", ep0Path, err)
+	}
 
 	b := &ncmFfsBridge{
 		ffsDir:      ffsDir,
@@ -341,7 +345,7 @@ func (b *ncmFfsBridge) runEp0Loop() {
 	defer b.setUSBActive(false, "ncm_ep0_exit")
 	var ev [12]byte
 	for !b.stopping.Load() {
-		n, err := rawRead(b.ep0Fd, ev[:])
+		n, err := readEp0Event(b.ep0Fd, ev[:], &b.stopping)
 		if err != nil {
 			if b.stopping.Load() {
 				return
@@ -394,37 +398,37 @@ func (b *ncmFfsBridge) handleSetup(reqType, req byte, wLength uint16) {
 		if int(wLength) < len(resp) {
 			resp = resp[:wLength]
 		}
-		_, _ = rawWrite(b.ep0Fd, resp)
+		_, _ = ep0SetupWrite(b.ep0Fd, resp)
 	case reqType == 0xA1 && req == ncmReqGetNetAddress:
 		mac := []byte{0x02, 0x47, 0x50, 0x4E, 0x43, 0x02}
 		if int(wLength) < len(mac) {
 			mac = mac[:wLength]
 		}
-		_, _ = rawWrite(b.ep0Fd, mac)
+		_, _ = ep0SetupWrite(b.ep0Fd, mac)
 	case reqType == 0xA1 && req == ncmReqGetNtbFormat:
-		_, _ = rawWrite(b.ep0Fd, []byte{0x00, 0x00}) // NTB-16
+		_, _ = ep0SetupWrite(b.ep0Fd, []byte{0x00, 0x00}) // NTB-16
 	case reqType == 0xA1 && req == ncmReqGetNtbInputSize:
 		var out [4]byte
 		binary.LittleEndian.PutUint32(out[:], b.ntbInputSize.Load())
-		_, _ = rawWrite(b.ep0Fd, out[:])
+		_, _ = ep0SetupWrite(b.ep0Fd, out[:])
 	case reqType == 0x21 && req == ncmReqSetNtbInputSize:
 		buf := make([]byte, wLength)
 		if wLength >= 4 {
-			if n, err := rawRead(b.ep0Fd, buf); err == nil && n >= 4 {
+			if n, err := ep0SetupRead(b.ep0Fd, buf); err == nil && n >= 4 {
 				sz := binary.LittleEndian.Uint32(buf[0:4])
 				if sz >= 2048 && sz <= ncmMaxNtbSize {
 					b.ntbInputSize.Store(sz)
 				}
 			}
 		} else {
-			_, _ = rawRead(b.ep0Fd, nil)
+			_, _ = ep0SetupRead(b.ep0Fd, nil)
 		}
 	case reqType == 0x21 && (req == ncmReqSetNtbFormat || req == cdcReqSetEthPktFilter || req == ncmReqSetNetAddress):
 		if wLength > 0 {
 			buf := make([]byte, wLength)
-			_, _ = rawRead(b.ep0Fd, buf)
+			_, _ = ep0SetupRead(b.ep0Fd, buf)
 		} else {
-			_, _ = rawRead(b.ep0Fd, nil)
+			_, _ = ep0SetupRead(b.ep0Fd, nil)
 		}
 	default:
 		stallEp0(b.ep0Fd, reqType)

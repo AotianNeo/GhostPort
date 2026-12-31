@@ -292,7 +292,7 @@ func (e *botEngine) runEp0Loop() {
 	defer e.wakeLock.SetActive(false, "ep0_exit")
 	var evBuf [12]byte
 	for !e.stopping.Load() {
-		n, err := rawRead(e.ep0Fd, evBuf[:])
+		n, err := readEp0Event(e.ep0Fd, evBuf[:], &e.stopping)
 		if err != nil {
 			if e.stopping.Load() {
 				return
@@ -352,14 +352,14 @@ func (e *botEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint1
 		if e.verbose {
 			log.Printf("[ep0] GET_MAX_LUN (iface=%d) -> %d", wIndex, e.maxLun)
 		}
-		_, _ = rawWrite(e.ep0Fd, []byte{e.maxLun})
+		_, _ = ep0SetupWrite(e.ep0Fd, []byte{e.maxLun})
 		return
 	}
 	// Class | Interface | OUT -> BULK_ONLY_MASS_STORAGE_RESET (0xFF)
 	if reqType == 0x21 && req == usbBulkResetRequest && wValue == 0 && wLength == 0 {
 		log.Printf("[ep0] BULK_ONLY_MASS_STORAGE_RESET (iface=%d)", wIndex)
 		e.resetAllLuns()
-		_, _ = rawRead(e.ep0Fd, nil)
+		_, _ = ep0SetupRead(e.ep0Fd, nil)
 		return
 	}
 
@@ -367,9 +367,9 @@ func (e *botEngine) handleSetup(reqType, req byte, wValue, wIndex, wLength uint1
 		reqType, req, wValue, wIndex, wLength)
 	var dummy [1]byte
 	if (reqType & 0x80) != 0 {
-		_, _ = rawRead(e.ep0Fd, dummy[:])
+		_, _ = ep0SetupRead(e.ep0Fd, dummy[:])
 	} else {
-		_, _ = rawWrite(e.ep0Fd, dummy[:])
+		_, _ = ep0SetupWrite(e.ep0Fd, dummy[:])
 	}
 }
 
@@ -488,6 +488,9 @@ func main() {
 	strs := buildStrings()
 	if err := writeAll(ep0Fd, strs); err != nil {
 		log.Fatalf("write strings to ep0 (%d bytes): %v", len(strs), err)
+	}
+	if err := setEp0NonBlock(ep0Fd); err != nil {
+		log.Fatalf("set O_NONBLOCK on %s: %v", ep0Path, err)
 	}
 
 	// Do NOT open ep1/ep2 before FUNCTIONFS_ENABLE! Holding ep1/ep2 open across FUNCTIONFS_UNBIND

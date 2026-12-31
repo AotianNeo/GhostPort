@@ -84,7 +84,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.3.4";
+    public static final String VERSION = "1.3.5";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
     private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
@@ -156,7 +156,11 @@ public final class UsbCtl {
     private static final String ALTDUSB_FUNC_DIR = GADGET_DIR + "/functions/ffs.altdusb";
     private static final String ALTDUSB_EARLY_FUNC_DIR = "/config/usb_gadget/g2/functions/ffs.altdusbearly";
     private static final String ALTDUSB_LINK_NAME = "altdusb";
+    private static final String ALTDUSB_SUSPEND_REASON_PATH = RUNTIME_DIR + "/.altdusb_suspend_reason";
     private static final long ALTDUSB_TRANSITION_GRACE_MS = 4500L;
+    private static final long ALTDUSB_STAGE_JOIN_WAIT_MS = 3400L;
+    private static final long ALTDUSB_BOUNCE_WINDOW_MS = 60_000L;
+    private static final int ALTDUSB_BOUNCE_LIMIT = 2;
 
     private static final String MCA_INPUT_SUSPEND = "/sys/devices/platform/soc/soc:mca_charge_interface/input_suspend";
     private static final String MCA_SUSPEND_STATUS = "/sys/devices/platform/soc/soc:mca_charge_interface/suspend_status";
@@ -279,6 +283,14 @@ public final class UsbCtl {
     private volatile boolean mOtgHostYielded = false;
     private volatile boolean mAutoHostRecoveryExhausted = false;
     private volatile long mAltDusbTransitionSinceMs = 0L;
+    private volatile long mAltDusbIgnoreBounceUntilMs = 0L;
+    private volatile boolean mLastAltDusbPresent = false;
+    private volatile int mAltDusbBounceCount = 0;
+    private volatile long mAltDusbLastBounceMs = 0L;
+    private volatile int mAltDusbCableOffTicks = 0;
+    private volatile int mAltDusbOrphanDirTicks = 0;
+    private volatile String mAltDusbPausedReason = "";
+    private volatile boolean mAltDusbExplicitOff = false;
     private final AtomicBoolean mHostRecoveryRunning = new AtomicBoolean(false);
     private volatile boolean mForceRecreateKernelNet = false;
 
@@ -480,10 +492,19 @@ public final class UsbCtl {
 
         mWorker.execute(() -> {
             restoreTouchpadGestureGuard("daemon_startup");
+            // Clean any orphaned ffs.altdusb left behind by a prior kernel error so AltDusB never hits EEXIST
+            cleanupOrphanAltDusbFuncDirLocked();
+            String persistedSuspend = readTrim(ALTDUSB_SUSPEND_REASON_PATH);
+            if (!persistedSuspend.isEmpty()) {
+                deletePathSilent(ALTDUSB_SUSPEND_REASON_PATH);
+                mAltDusbPausedReason = "";
+            }
             // Ensure AltDusB (if installed & enabled in boot-only mode) is upgraded to usb=always
             // so AltDusB provides full-lifecycle USB ADB alongside GhostPort, not just during boot.
             if (isAltDusbActiveForAdb() && "boot".equals(getAltDusbUsbMode())) {
-                log("Startup detected AltDusB in usb=boot mode; upgrading to usb=always for full-lifecycle ADB");
+                log("Startup detected AltDusB in usb=boot mode"
+                        + (persistedSuspend.isEmpty() ? "" : (" (previous pause=" + persistedSuspend + ")"))
+                        + "; upgrading to usb=always for full-lifecycle ADB");
                 configureAltDusbUsbMode("always");
             }
             // Clean any orphaned ghostport-engine from previous daemon crash if FFS isn't linked
@@ -851,7 +872,8 @@ public final class UsbCtl {
                                 : getEffectiveNetModeLocked();
                         boolean wantAdb = req.containsKey("adb")
                                 ? JsonUtil.bool(req, "adb", false)
-                                : (mAdbEnabled || isAdbLinkedInConfig() || isAltDusbUsbAlways());
+                                : (mAdbEnabled || isAdbLinkedInConfig() || isAltDusbUsbAlways()
+                                    || "exclusive_mode".equals(mAltDusbPausedReason));
                         boolean wantMtp = req.containsKey("mtp")
                                 ? JsonUtil.bool(req, "mtp", false)
                                 : curMtpActive;
@@ -905,15 +927,26 @@ public final class UsbCtl {
                     // When AltDusB is providing ADB (stock adbd off), map GhostPort's ADB chip directly to
                     // AltDusB's USB mode ("always" when ON, "boot" when explicitly toggled OFF) and NEVER
                     // flip Settings.Global.ADB_ENABLED or launch stock adbd (which would pause AltDusB!).
+                    // Note: turning ON runs before applyCompositeGadgetLocked so AltDusB is ready for Stage::Join;
+                    // turning OFF is finalized inside applyCompositeGadgetLocked while UDC is already unbound.
                     if (req.containsKey("adb") && isAltDusbActiveForAdb() && !"apple".equals(wantHid)) {
-                        boolean wasAltAlways = isAltDusbUsbAlways();
-                        if (wantAdb && !wasAltAlways) {
-                            configureAltDusbUsbMode("always");
-                        } else if (!wantAdb && wasAltAlways) {
-                            configureAltDusbUsbMode("boot");
+                        mAltDusbPausedReason = "";
+                        deletePathSilent(ALTDUSB_SUSPEND_REASON_PATH);
+                        mAltDusbBounceCount = 0;
+                        mAltDusbLastBounceMs = 0L;
+                        if (wantAdb) {
+                            mAltDusbExplicitOff = false;
+                            if (!isAltDusbUsbAlways()) {
+                                configureAltDusbUsbMode("always");
+                            }
+                        } else {
+                            mAltDusbExplicitOff = true;
                         }
                     }
                     applyCompositeGadgetLocked(luns, mManagedByRpc, mRequestedEngine, wantSpeed, wantHid, wantNet, wantAdb, wantMtp);
+                    if (req.containsKey("adb") && !wantAdb && isAltDusbActiveForAdb() && isAltDusbUsbAlways()) {
+                        configureAltDusbUsbMode("boot");
+                    }
                 }
                 Map<String, Object> res = buildStatusMap();
                 res.put("ok", true);
@@ -1506,6 +1539,78 @@ public final class UsbCtl {
         // Clear Xiaomi MCA SDP current boost immediately if USB VBUS goes offline (e.g. cable unplugged)
         if (mMcaCurrentBoosted && !"1".equals(readTrim("/sys/class/power_supply/usb/online"))) {
             clearMcaMaxUsbCurrent();
+        }
+
+        // 1.5 AltDusB disconnect-storm circuit breaker & cable-unplug auto-resume.
+        // AltDusB v0.4.1 tears down UDC after 1s/10s when a connected PC fails/skips ADB auth,
+        // and its waiting loop can exit immediately after UDC rebind while state != configured,
+        // causing rapid reconnect loops. Pausing AltDusB for the rest of the current cable session
+        // after repeated bounces protects GhostPort while auto-restoring usb=always on replug.
+        if (!mTransitioning) {
+            boolean cablePresent = isPhysicalDeviceCableConnected()
+                    || "1".equals(readTrim("/sys/class/power_supply/usb/online"));
+            if (!cablePresent && !isTypeCFlippedToHost()) {
+                mAltDusbCableOffTicks++;
+                if (mAltDusbCableOffTicks == 4) {
+                    mAltDusbBounceCount = 0;
+                    mAltDusbLastBounceMs = 0L;
+                    mLastAltDusbPresent = false;
+                    mAltDusbOrphanDirTicks = 0;
+                    if ("plug_session_storm".equals(mAltDusbPausedReason)) {
+                        mWorker.execute(() -> restoreAltDusbIfPausedByGhostPort("physical_usb_disconnect"));
+                    }
+                }
+            } else {
+                mAltDusbCableOffTicks = 0;
+                if (!isTypeCFlippedToHost()) {
+                    boolean altLinkedNow = isAltDusbLinkedInConfig();
+                    boolean altDirExists = new File(ALTDUSB_FUNC_DIR).isDirectory();
+                    boolean altPresentNow = altLinkedNow || altDirExists;
+                    long nowTick = SystemClock.elapsedRealtime();
+
+                    // Auto-clean orphaned ffs.altdusb dir (not linked & no live usb-session for >6s)
+                    if (altDirExists && !altLinkedNow && !curUdc.isEmpty()) {
+                        mAltDusbOrphanDirTicks++;
+                        if (mAltDusbOrphanDirTicks >= 12) {
+                            mAltDusbOrphanDirTicks = 0;
+                            mWorker.execute(() -> {
+                                synchronized (mUsbLock) {
+                                    if (!mTransitioning) {
+                                        cleanupOrphanAltDusbFuncDirLocked();
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        mAltDusbOrphanDirTicks = 0;
+                    }
+
+                    if (mLastAltDusbPresent && !altPresentNow && nowTick >= mAltDusbIgnoreBounceUntilMs) {
+                        if (mAltDusbLastBounceMs > 0L && (nowTick - mAltDusbLastBounceMs) > ALTDUSB_BOUNCE_WINDOW_MS) {
+                            mAltDusbBounceCount = 0;
+                        }
+                        mAltDusbBounceCount++;
+                        mAltDusbLastBounceMs = nowTick;
+                        log("AltDusB USB interface released while cable remained attached (bounce #"
+                                + mAltDusbBounceCount + "/" + ALTDUSB_BOUNCE_LIMIT + ")");
+                        if (mAltDusbBounceCount >= ALTDUSB_BOUNCE_LIMIT && mAltDusbPausedReason.isEmpty()) {
+                            mAltDusbBounceCount = 0;
+                            mAltDusbPausedReason = "plug_session_storm";
+                            writeFileText(ALTDUSB_SUSPEND_REASON_PATH, "plug_session_storm");
+                            mAltDusbIgnoreBounceUntilMs = nowTick + 5000L;
+                            log("AltDusB USB bounced " + ALTDUSB_BOUNCE_LIMIT
+                                    + "x on same cable (unpaired host or no active adb client); pausing AltDusB USB "
+                                    + "for this plug session to stop disconnect storm (auto-resumes on replug or ADB toggle)");
+                            mWorker.execute(() -> {
+                                if (isAltDusbActiveForAdb() && isAltDusbUsbAlways()) {
+                                    configureAltDusbUsbMode("boot");
+                                }
+                            });
+                        }
+                    }
+                    mLastAltDusbPresent = altPresentNow;
+                }
+            }
         }
 
         // 2. Track physical cable disconnect to reset popup latch cleanly
@@ -2300,6 +2405,9 @@ public final class UsbCtl {
                 }
                 unbindUdcAndSettle();
                 releaseAltDusbLinkAndWaitLocked();
+                if (!composite && isAltDusbActiveForAdb() && isAltDusbUsbAlways()) {
+                    pauseAltDusbForReasonLocked("exclusive_mode");
+                }
 
                 if (!composite) {
                     // Pure UEFI/BIOS/Windows Bootable Mode (zero os_desc, zero MTP/ADB)
@@ -2434,7 +2542,12 @@ public final class UsbCtl {
                 if (adbWasBound && isNativeAdbLinkedInConfig()) {
                     waitForAdbFfsCycle(adbEp1InoBefore, 350L);
                 }
+                if (composite && !isNativeAdbLinkedInConfig() && isAltDusbActiveForAdb() && isAltDusbUsbAlways()
+                        && isUdcEmpty() && !listConfigFunctionTargets().isEmpty()) {
+                    waitForAltDusbStageJoinLocked(ALTDUSB_STAGE_JOIN_WAIT_MS);
+                }
                 bindUdcWithRetry(ctrl, 600L);
+                mAltDusbIgnoreBounceUntilMs = SystemClock.elapsedRealtime() + 5000L;
 
                 mActiveLuns = new ArrayList<>(specs);
                 mMountStrategy = strategy;
@@ -2701,6 +2814,12 @@ public final class UsbCtl {
                 boolean needStopLegacyTether = !selfNetRunning
                         && ((curUsbFuncs & (FUNC_NCM | FUNC_RNDIS)) != 0 || isStockSystemTetherLinked());
                 boolean needMtpPrep = mtpOn && !new File("/dev/usb-ffs/mtp/ep1").exists();
+                if (adbOn && isAltDusbActiveForAdb()) {
+                    if ("exclusive_mode".equals(mAltDusbPausedReason)
+                            || (allowTetherRecovery && "plug_session_storm".equals(mAltDusbPausedReason))) {
+                        restoreAltDusbIfPausedByGhostPort("composite_adb_on");
+                    }
+                }
                 boolean useAltDusb = adbOn && isAltDusbActiveForAdb();
                 boolean needAdbStart = adbOn && !isNativeAdbReady() && !isAltDusbUsbAlways();
                 boolean needAdbRestore = !adbOn && mStartedAdbdByUs;
@@ -2771,6 +2890,16 @@ public final class UsbCtl {
                 freezeGadgetHal();
                 unbindUdcAndSettle();
                 releaseAltDusbLinkAndWaitLocked();
+                // If entering an ADB-off mode (Pure BIOS 0525:a4a5, Apple Trackpad 05AC:0265, or explicit ADB off)
+                // while AltDusB is in usb=always, pause AltDusB NOW while UDC is already unbound so it never
+                // hijacks the single-interface gadget 2s later via Stage::Live!
+                if (!adbOn && isAltDusbActiveForAdb() && isAltDusbUsbAlways()) {
+                    if (mAltDusbExplicitOff) {
+                        configureAltDusbUsbMode("boot");
+                    } else {
+                        pauseAltDusbForReasonLocked("exclusive_mode");
+                    }
+                }
                 clearConfigFunctionLinks();
                 deletePathSilent(OS_DESC_LINK);
 
@@ -2958,8 +3087,14 @@ public final class UsbCtl {
                     }
                 }
 
-                // 7. Bind UDC with retry (handles adbd ep0 reopen window cleanly)
+                // 7. Hand off to AltDusB Stage::Join BEFORE UDC bind so host enumerates the final
+                //    composite layout once (zero Stage::Live disconnect/re-enumeration), then bind UDC.
+                boolean useAltDusbJoin = adbOn && !pureApple && isAltDusbActiveForAdb() && isAltDusbUsbAlways();
+                if (useAltDusbJoin && isUdcEmpty() && !listConfigFunctionTargets().isEmpty()) {
+                    waitForAltDusbStageJoinLocked(ALTDUSB_STAGE_JOIN_WAIT_MS);
+                }
                 bindUdcWithRetry(ctrl, 600L);
+                mAltDusbIgnoreBounceUntilMs = SystemClock.elapsedRealtime() + 5000L;
                 if (hasHid) {
                     waitForHidNodes(hidMode);
                 }
@@ -3126,7 +3261,11 @@ public final class UsbCtl {
                     sleepQuiet(35L);
                 }
 
+                if ("exclusive_mode".equals(mAltDusbPausedReason)) {
+                    restoreAltDusbIfPausedByGhostPort("exit_exclusive_mode");
+                }
                 restoreAndroidUsbMode(savedMode);
+                mAltDusbIgnoreBounceUntilMs = SystemClock.elapsedRealtime() + 5000L;
                 log("Virtual drive exit complete; UDC=" + readTrim(GADGET_DIR + "/UDC")
                         + ", funcs=" + funcsToName(getCurrentFunctionsSafe()));
             } catch (Throwable t) {
@@ -5660,7 +5799,8 @@ public final class UsbCtl {
                     if (isUdcEmpty()) {
                         recoverBrokenAndroidGadgetIfNeeded("manual_guest_role_restore");
                     }
-                } else if (mVirtualDriveActive && !mCompositeCustomActive && "none".equals(mNetMode) && !mActiveLuns.isEmpty()) {
+                } else if (mVirtualDriveActive && !mCompositeCustomActive && !mAdbEnabled
+                        && !"composite".equals(mMountStrategy) && "none".equals(mNetMode) && !mActiveLuns.isEmpty()) {
                     mountLunsInternal(new ArrayList<>(mActiveLuns), mMountStrategy, mManagedByRpc,
                             mRequestedEngine, mUsbSpeed, mHidActive);
                 } else {
@@ -6083,12 +6223,72 @@ public final class UsbCtl {
         }
     }
 
+    private static boolean isAltDusbSessionRunning() {
+        File procDir = new File("/proc");
+        String[] entries = procDir.list();
+        if (entries == null) return false;
+        for (String name : entries) {
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+            try {
+                byte[] raw = Files.readAllBytes(Paths.get("/proc", name, "cmdline"));
+                if (raw.length == 0) continue;
+                String cmd = new String(raw, StandardCharsets.UTF_8);
+                if (cmd.contains("altdusb") && cmd.contains("usb-session")) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static void cleanupOrphanAltDusbFuncDirLocked() {
+        File funcDir = new File(ALTDUSB_FUNC_DIR);
+        if (!funcDir.isDirectory()) return;
+        if (isAltDusbLinkedInConfig() || isAltDusbSessionRunning()) return;
+        try {
+            if (Files.deleteIfExists(Paths.get(ALTDUSB_FUNC_DIR))) {
+                log("Cleaned orphaned " + ALTDUSB_FUNC_DIR + " directory so AltDusB can re-attach cleanly");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void pauseAltDusbForReasonLocked(String reason) {
+        if (!isAltDusbActiveForAdb() || !isAltDusbUsbAlways()) return;
+        mAltDusbIgnoreBounceUntilMs = SystemClock.elapsedRealtime() + 5000L;
+        if (configureAltDusbUsbMode("boot")) {
+            mAltDusbPausedReason = reason;
+            writeFileText(ALTDUSB_SUSPEND_REASON_PATH, reason);
+            log("Paused AltDusB USB -> boot (reason=" + reason + "; will auto-restore usb=always)");
+        }
+    }
+
+    private void restoreAltDusbIfPausedByGhostPort(String trigger) {
+        String reason = mAltDusbPausedReason;
+        if (reason == null || reason.isEmpty()) {
+            reason = readTrim(ALTDUSB_SUSPEND_REASON_PATH);
+        }
+        mAltDusbPausedReason = "";
+        deletePathSilent(ALTDUSB_SUSPEND_REASON_PATH);
+        mAltDusbBounceCount = 0;
+        mAltDusbLastBounceMs = 0L;
+        if (reason.isEmpty()) return;
+        if (isAltDusbActiveForAdb() && "boot".equals(getAltDusbUsbMode())) {
+            cleanupOrphanAltDusbFuncDirLocked();
+            if (configureAltDusbUsbMode("always")) {
+                log("Restored AltDusB usb=always (trigger=" + trigger + ", previous_pause=" + reason + ")");
+            }
+        }
+    }
+
     /**
      * Cleanly releases AltDusB's ConfigFS link while UDC is unbound and waits briefly for
      * AltDusB's lifecycle monitor (100ms poll) to reap usb-session & rmdir ffs.altdusb
-     * so its subsequent Stage::Live re-attach never collides with EEXIST.
+     * so its subsequent Stage::Join/Live re-attach never collides with EEXIST.
      */
-    private static void releaseAltDusbLinkAndWaitLocked() {
+    private void releaseAltDusbLinkAndWaitLocked() {
+        mAltDusbIgnoreBounceUntilMs = SystemClock.elapsedRealtime() + 5000L;
         boolean linked = isAltDusbLinkedInConfig();
         File funcDir = new File(ALTDUSB_FUNC_DIR);
         if (!linked && !funcDir.isDirectory()) return;
@@ -6096,10 +6296,40 @@ public final class UsbCtl {
             Files.deleteIfExists(Paths.get(CONFIG_DIR, ALTDUSB_LINK_NAME));
         } catch (Throwable ignored) {
         }
-        long deadline = SystemClock.elapsedRealtime() + 550L;
+        long deadline = SystemClock.elapsedRealtime() + 750L;
         while (SystemClock.elapsedRealtime() < deadline && funcDir.isDirectory()) {
             sleepQuiet(25L);
         }
+        if (funcDir.isDirectory() && !isAltDusbLinkedInConfig() && !isAltDusbSessionRunning()) {
+            cleanupOrphanAltDusbFuncDirLocked();
+        }
+        mLastAltDusbPresent = isAltDusbLinkedInConfig() || funcDir.isDirectory();
+    }
+
+    /**
+     * Waits while UDC is unbound and GhostPort functions are already linked so AltDusB can
+     * attach its FunctionFS interface via Stage::Join before UDC is bound once atomically,
+     * eliminating Stage::Live post-enumeration UDC unbind/rebind disconnect flashes.
+     */
+    private boolean waitForAltDusbStageJoinLocked(long timeoutMs) {
+        cleanupOrphanAltDusbFuncDirLocked();
+        long start = SystemClock.elapsedRealtime();
+        long deadline = start + timeoutMs;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (isAltDusbLinkedInConfig()) {
+                mLastAltDusbPresent = true;
+                mAltDusbIgnoreBounceUntilMs = SystemClock.elapsedRealtime() + 5000L;
+                log("AltDusB Stage::Join attached in " + (SystemClock.elapsedRealtime() - start)
+                        + "ms; binding UDC atomically");
+                return true;
+            }
+            if (!isUdcEmpty() || isNativeAdbReady() || !isAltDusbUsbAlways()) {
+                return false;
+            }
+            sleepQuiet(40L);
+        }
+        log("AltDusB Stage::Join wait (" + timeoutMs + "ms) elapsed; binding UDC directly");
+        return false;
     }
 
     private static boolean isNativeAdbReady() {
@@ -6516,6 +6746,8 @@ public final class UsbCtl {
         m.put("altdusb_enabled", altDusbEnabled);
         m.put("altdusb_usb_mode", altDusbUsbMode);
         m.put("altdusb_linked", altDusbLinked);
+        m.put("altdusb_paused_reason", mAltDusbPausedReason);
+        m.put("altdusb_bounce_count", mAltDusbBounceCount);
         m.put("adbd_state", SystemProperties.get("init.svc.adbd", ""));
         m.put("hal_state", halStates.length() == 0 ? "NOT RUNNING" : halStates.toString());
         m.put("charge_suspended", isChargeSuspended());
@@ -6587,11 +6819,13 @@ public final class UsbCtl {
         System.out.println("Charging         : " + (JsonUtil.bool(m, "charge_suspended", false) ? "SUSPENDED" : "ENABLED")
                 + " (battery=" + JsonUtil.str(m, "battery_status", "") + " " + JsonUtil.str(m, "battery_pct", "") + "%)");
         String adbProv = JsonUtil.str(m, "adb_provider", "none");
+        String altPaused = JsonUtil.str(m, "altdusb_paused_reason", "");
         System.out.println("ADB Ready        : " + JsonUtil.bool(m, "adb_ready", false)
                 + " (provider=" + adbProv
                 + ("altdusb".equals(adbProv)
                 ? (", usb=" + JsonUtil.str(m, "altdusb_usb_mode", "off")
-                + ", linked=" + JsonUtil.bool(m, "altdusb_linked", false))
+                + ", linked=" + JsonUtil.bool(m, "altdusb_linked", false)
+                + (altPaused.isEmpty() ? "" : (", paused=" + altPaused)))
                 : (", adbd=" + JsonUtil.str(m, "adbd_state", ""))) + ")");
         System.out.println("Gadget HAL       : " + JsonUtil.str(m, "hal_state", ""));
         System.out.println("Daemon / SysSrv  : daemon=" + JsonUtil.numInt(m, "daemon_pid", -1)
