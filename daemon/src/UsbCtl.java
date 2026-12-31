@@ -51,6 +51,7 @@ import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
@@ -83,7 +84,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.3.3";
+    public static final String VERSION = "1.3.4";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
     private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
@@ -149,6 +150,13 @@ public final class UsbCtl {
     private static final String RNDIS_FUNC_DIR = GADGET_DIR + "/functions/gsi.rndis";
     private static final String ADB_FUNC_DIR = GADGET_DIR + "/functions/ffs.adb";
     private static final String MTP_FUNC_DIR = GADGET_DIR + "/functions/ffs.mtp";
+    private static final String ALTDUSB_BIN = "/data/adb/modules/altdusb/bin/altdusb";
+    private static final String ALTDUSB_CONFIG_PATH = "/data/adb/altdusb/config.json";
+    private static final String ALTDUSB_CONTROL_SOCK = "/data/adb/altdusb/control.sock";
+    private static final String ALTDUSB_FUNC_DIR = GADGET_DIR + "/functions/ffs.altdusb";
+    private static final String ALTDUSB_EARLY_FUNC_DIR = "/config/usb_gadget/g2/functions/ffs.altdusbearly";
+    private static final String ALTDUSB_LINK_NAME = "altdusb";
+    private static final long ALTDUSB_TRANSITION_GRACE_MS = 4500L;
 
     private static final String MCA_INPUT_SUSPEND = "/sys/devices/platform/soc/soc:mca_charge_interface/input_suspend";
     private static final String MCA_SUSPEND_STATUS = "/sys/devices/platform/soc/soc:mca_charge_interface/suspend_status";
@@ -270,6 +278,7 @@ public final class UsbCtl {
     private volatile boolean mHostFlipPendingGadgetRestore = false;
     private volatile boolean mOtgHostYielded = false;
     private volatile boolean mAutoHostRecoveryExhausted = false;
+    private volatile long mAltDusbTransitionSinceMs = 0L;
     private final AtomicBoolean mHostRecoveryRunning = new AtomicBoolean(false);
     private volatile boolean mForceRecreateKernelNet = false;
 
@@ -471,6 +480,12 @@ public final class UsbCtl {
 
         mWorker.execute(() -> {
             restoreTouchpadGestureGuard("daemon_startup");
+            // Ensure AltDusB (if installed & enabled in boot-only mode) is upgraded to usb=always
+            // so AltDusB provides full-lifecycle USB ADB alongside GhostPort, not just during boot.
+            if (isAltDusbActiveForAdb() && "boot".equals(getAltDusbUsbMode())) {
+                log("Startup detected AltDusB in usb=boot mode; upgrading to usb=always for full-lifecycle ADB");
+                configureAltDusbUsbMode("always");
+            }
             // Clean any orphaned ghostport-engine from previous daemon crash if FFS isn't linked
             if (!isFfsStorageLinked()) {
                 stopFfsStorageEngine(true, true);
@@ -836,7 +851,7 @@ public final class UsbCtl {
                                 : getEffectiveNetModeLocked();
                         boolean wantAdb = req.containsKey("adb")
                                 ? JsonUtil.bool(req, "adb", false)
-                                : (mAdbEnabled || isAdbLinkedInConfig());
+                                : (mAdbEnabled || isAdbLinkedInConfig() || isAltDusbUsbAlways());
                         boolean wantMtp = req.containsKey("mtp")
                                 ? JsonUtil.bool(req, "mtp", false)
                                 : curMtpActive;
@@ -874,7 +889,7 @@ public final class UsbCtl {
                             : getEffectiveNetModeLocked();
                     boolean wantAdb = req.containsKey("adb")
                             ? JsonUtil.bool(req, "adb", false)
-                            : (mAdbEnabled || isAdbLinkedInConfig());
+                            : (mAdbEnabled || isAdbLinkedInConfig() || isAltDusbUsbAlways());
                     boolean wantMtp = req.containsKey("mtp")
                             ? JsonUtil.bool(req, "mtp", false)
                             : (mMtpEnabled || (!mCompositeCustomActive && !mVirtualDriveActive && !mHidActive && "mtp".equals(detectCurrentAndroidMode())));
@@ -886,6 +901,17 @@ public final class UsbCtl {
                             : mUsbSpeed;
                     if (luns.isEmpty() && "none".equals(wantHid) && "none".equals(wantNet) && !wantAdb && !wantMtp) {
                         writeFileText(SAVED_MODE_PATH, "charging");
+                    }
+                    // When AltDusB is providing ADB (stock adbd off), map GhostPort's ADB chip directly to
+                    // AltDusB's USB mode ("always" when ON, "boot" when explicitly toggled OFF) and NEVER
+                    // flip Settings.Global.ADB_ENABLED or launch stock adbd (which would pause AltDusB!).
+                    if (req.containsKey("adb") && isAltDusbActiveForAdb() && !"apple".equals(wantHid)) {
+                        boolean wasAltAlways = isAltDusbUsbAlways();
+                        if (wantAdb && !wasAltAlways) {
+                            configureAltDusbUsbMode("always");
+                        } else if (!wantAdb && wasAltAlways) {
+                            configureAltDusbUsbMode("boot");
+                        }
                     }
                     applyCompositeGadgetLocked(luns, mManagedByRpc, mRequestedEngine, wantSpeed, wantHid, wantNet, wantAdb, wantMtp);
                 }
@@ -1366,6 +1392,18 @@ public final class UsbCtl {
                 mHostFlipTicks = 0;
             }
 
+            // Track AltDusB Stage::Live 1s settle() window (UDC transiently empty while ffs.altdusb exists)
+            boolean altDusbGrace = false;
+            if (curUdc.isEmpty() && isAltDusbTransitioning()) {
+                long tNow = SystemClock.elapsedRealtime();
+                if (mAltDusbTransitionSinceMs == 0L) {
+                    mAltDusbTransitionSinceMs = tNow;
+                }
+                altDusbGrace = (tNow - mAltDusbTransitionSinceMs) < ALTDUSB_TRANSITION_GRACE_MS;
+            } else {
+                mAltDusbTransitionSinceMs = 0L;
+            }
+
             if ("host".equals(mManualTypeCRole)) {
                 // User explicitly chose manual Host/OTG mode: never fight it or touch Gadget HAL!
                 mHostFlipTicks = 0;
@@ -1424,7 +1462,9 @@ public final class UsbCtl {
                     String dataRole = readTrim("/sys/class/typec/port0/data_role");
                     boolean isDeviceRole = dataRole.isEmpty() || dataRole.contains("[device]");
                     boolean netDead = !"none".equals(mNetMode) && (mFfsNetProc == null || !mFfsNetProc.isAlive());
-                    if (isDeviceRole && !mHostRecoveryRunning.get()
+                    if (altDusbGrace && !mHostFlipPendingGadgetRestore && !netDead) {
+                        mEmptyUdcTicks = 0;
+                    } else if (isDeviceRole && !mHostRecoveryRunning.get()
                             && (mHostFlipPendingGadgetRestore || curUdc.isEmpty() || netDead)) {
                         mEmptyUdcTicks++;
                         if ((mHostFlipPendingGadgetRestore || mEmptyUdcTicks >= 4)
@@ -1449,7 +1489,7 @@ public final class UsbCtl {
                     }
                 }
             } else if (!mVirtualDriveActive && !mHidActive && !mCompositeCustomActive) {
-                if (curUdc.isEmpty() && !isTypeCFlippedToHost() && isUdcPeripheralReadyNow()) {
+                if (curUdc.isEmpty() && !altDusbGrace && !isTypeCFlippedToHost() && isUdcPeripheralReadyNow()) {
                     mEmptyUdcTicks++;
                     long now = SystemClock.elapsedRealtime();
                     if (mEmptyUdcTicks >= 4 && (now - mLastSelfHealAt) > 8000L) {
@@ -2251,7 +2291,7 @@ public final class UsbCtl {
 
                 // 1. Stop any active FunctionFS engines BEFORE writing UDC=none to avoid kernel
                 //    functionfs_unbind() deadlock while ep1/ep2 are still held open.
-                boolean adbWasBound = composite && !isUdcEmpty() && isAdbLinkedInConfig();
+                boolean adbWasBound = composite && !isUdcEmpty() && isNativeAdbLinkedInConfig();
                 long adbEp1InoBefore = adbWasBound ? getFileInode("/dev/usb-ffs/adb/ep1") : -1L;
                 stopFfsStorageEngine(false);
                 stopFfsHidEngine(false);
@@ -2259,6 +2299,7 @@ public final class UsbCtl {
                     stopSelfNetEngine(false, false);
                 }
                 unbindUdcAndSettle();
+                releaseAltDusbLinkAndWaitLocked();
 
                 if (!composite) {
                     // Pure UEFI/BIOS/Windows Bootable Mode (zero os_desc, zero MTP/ADB)
@@ -2267,7 +2308,8 @@ public final class UsbCtl {
                     clearConfigFunctionLinks();
                     stopSelfNetEngine(true, false);
                 } else {
-                    // Composite Coexistence Mode: keep existing MTP/ADB/etc., remove stale storage & HID links
+                    // Composite Coexistence Mode: keep existing MTP/native ADB, remove stale storage & HID links
+                    // (AltDusB link was cleanly released above and will re-join automatically after UDC bind)
                     removeStorageLinksOnly();
                     removeHidLinksOnly();
                     if (listConfigFunctionTargets().isEmpty()) {
@@ -2389,7 +2431,7 @@ public final class UsbCtl {
                     }
                 }
 
-                if (adbWasBound && isAdbLinkedInConfig()) {
+                if (adbWasBound && isNativeAdbLinkedInConfig()) {
                     waitForAdbFfsCycle(adbEp1InoBefore, 350L);
                 }
                 bindUdcWithRetry(ctrl, 600L);
@@ -2445,7 +2487,20 @@ public final class UsbCtl {
     }
 
     private void ensureAdbReadyLocked() {
-        if (isAdbReady()) return;
+        if (isNativeAdbReady()) return;
+        // AltDusB compatibility: when AltDusB is installed & enabled, NEVER flip Settings.Global.ADB_ENABLED
+        // or start stock adbd (either immediately forces AltDusB into paused_native and kills its ADB!).
+        // Instead ensure AltDusB's USB mode is "always" so it joins GhostPort's gadget cleanly via ffs.altdusb.
+        if (isAltDusbEnabled()) {
+            if (!isAltDusbUsbAlways()) {
+                if (configureAltDusbUsbMode("always")) {
+                    log("AltDusB active: switched usb mode -> always (skipping native adbd)");
+                }
+            } else {
+                log("AltDusB active (usb=always); skipping native adbd startup");
+            }
+            return;
+        }
         // CRITICAL: Never toggle Settings.Global.ADB_ENABLED while vendor.usbgadget-hal is SIGSTOPped,
         // otherwise UsbDeviceManager queues stalled HAL calls and hits 3.0s timeout rollback!
         resumeGadgetHal();
@@ -2472,12 +2527,12 @@ public final class UsbCtl {
         }
         long deadline = SystemClock.elapsedRealtime() + 2800L;
         while (SystemClock.elapsedRealtime() < deadline) {
-            if (isAdbReady()) {
+            if (isNativeAdbReady()) {
                 log("adbd ready (/dev/usb-ffs/adb/ep1 present)");
                 if (toggledSetting) {
                     // Wait briefly for unfrozen HAL to finish UsbDeviceManager's ADB_ENABLED=1 transaction
                     long halDl = SystemClock.elapsedRealtime() + 900L;
-                    while (SystemClock.elapsedRealtime() < halDl && (!isAdbLinkedInConfig() || isUdcEmpty())) {
+                    while (SystemClock.elapsedRealtime() < halDl && (!isNativeAdbLinkedInConfig() || isUdcEmpty())) {
                         sleepQuiet(20L);
                     }
                 }
@@ -2501,7 +2556,7 @@ public final class UsbCtl {
         }
         // Wait briefly for adbd shutdown & UsbDeviceManager callback to settle before HAL rebind
         long deadline = SystemClock.elapsedRealtime() + 800L;
-        while (SystemClock.elapsedRealtime() < deadline && (!findPidsByName("adbd").isEmpty() || isAdbLinkedInConfig())) {
+        while (SystemClock.elapsedRealtime() < deadline && (!findPidsByName("adbd").isEmpty() || isNativeAdbLinkedInConfig())) {
             sleepQuiet(25L);
         }
         sleepQuiet(50L);
@@ -2610,7 +2665,7 @@ public final class UsbCtl {
             // RNDIS and NCM ALWAYS run through our self-owned engine (kernel ncm.gp0/rndis.gp0 or ffs.gpnet)
             // so we NEVER depend on Android TetheringManager, IpServer, DhcpServer, or Qualcomm gsi.rndis!
             if (!hasStorage && !hasHid && !hasNet) {
-                if (mtpOn && (adbOn || !isAdbReady())) {
+                if (mtpOn && (adbOn || !isNativeAdbReady())) {
                     if (adbOn && !isAdbReady()) ensureAdbReadyLocked();
                     mDesiredNetOnReplug = "none";
                     mNetReplugPending = false;
@@ -2646,7 +2701,8 @@ public final class UsbCtl {
                 boolean needStopLegacyTether = !selfNetRunning
                         && ((curUsbFuncs & (FUNC_NCM | FUNC_RNDIS)) != 0 || isStockSystemTetherLinked());
                 boolean needMtpPrep = mtpOn && !new File("/dev/usb-ffs/mtp/ep1").exists();
-                boolean needAdbStart = adbOn && !isAdbReady();
+                boolean useAltDusb = adbOn && isAltDusbActiveForAdb();
+                boolean needAdbStart = adbOn && !isNativeAdbReady() && !isAltDusbUsbAlways();
                 boolean needAdbRestore = !adbOn && mStartedAdbdByUs;
 
                 if (needStopLegacyTether || needMtpPrep || needAdbStart || needAdbRestore) {
@@ -2710,10 +2766,11 @@ public final class UsbCtl {
                 //    then freeze vendor.usbgadget-hal and perform ultra-short atomic ConfigFS re-link.
                 if ("host".equals(mManualTypeCRole)) mManualTypeCRole = "auto";
                 ensureDeviceRoleBeforeUdcBind("composite_pre_freeze");
-                boolean adbWasBound = !isUdcEmpty() && isAdbLinkedInConfig();
+                boolean adbWasBound = !isUdcEmpty() && isNativeAdbLinkedInConfig();
                 long adbEp1InoBefore = adbWasBound ? getFileInode("/dev/usb-ffs/adb/ep1") : -1L;
                 freezeGadgetHal();
                 unbindUdcAndSettle();
+                releaseAltDusbLinkAndWaitLocked();
                 clearConfigFunctionLinks();
                 deletePathSilent(OS_DESC_LINK);
 
@@ -2893,7 +2950,7 @@ public final class UsbCtl {
                             Files.createSymbolicLink(Paths.get(CONFIG_DIR, "function" + (slot++)), Paths.get(HidController.HID_MOUSE_DIR));
                         }
                     }
-                    if (adbOn) {
+                    if (adbOn && !useAltDusb && isNativeAdbReady()) {
                         if (adbWasBound) {
                             waitForAdbFfsCycle(adbEp1InoBefore, 350L);
                         }
@@ -2955,7 +3012,7 @@ public final class UsbCtl {
                     restoreTypeCRoleDefaults();
                     resumeGadgetHal();
                     waitHalResumed(150L);
-                    callHalSetFunctions(isAdbReady() ? (FUNC_MTP | FUNC_ADB) : FUNC_MTP);
+                    callHalSetFunctions(isNativeAdbReady() ? (FUNC_MTP | FUNC_ADB) : FUNC_MTP);
                 } catch (Throwable recoverErr) {
                     log("applyCompositeGadgetLocked rollback note: " + recoverErr);
                 }
@@ -3004,6 +3061,7 @@ public final class UsbCtl {
                 stopFfsHidEngine(false);
                 stopSelfNetEngine(false, false);
                 unbindUdcAndSettle();
+                releaseAltDusbLinkAndWaitLocked();
 
                 clearConfigFunctionLinks();
                 deletePathSilent(OS_DESC_LINK);
@@ -3480,7 +3538,7 @@ public final class UsbCtl {
                     waitFunctionsZero(280L);
                     sleepQuiet(35L);
                 }
-                long wantHal = isAdbReady() ? FUNC_ADB : FUNC_MTP;
+                long wantHal = isNativeAdbReady() ? FUNC_ADB : FUNC_MTP;
                 String wantToken = (wantHal == FUNC_ADB) ? "ffs.adb" : "ffs.mtp";
                 if (readTrim(GADGET_DIR + "/UDC").isEmpty() || !listConfigFunctionTargets().toString().contains(wantToken)) {
                     prepareConfigFsForHalIfUdcEmpty();
@@ -3489,7 +3547,7 @@ public final class UsbCtl {
             }
             mNetMode = "none";
             mMtpEnabled = "mtp".equals(target);
-            mAdbEnabled = isAdbLinkedInConfig();
+            mAdbEnabled = isAdbLinkedInConfig() || isAltDusbUsbAlways();
             mCompositeCustomActive = false;
         }
     }
@@ -3608,7 +3666,7 @@ public final class UsbCtl {
                     waitFunctionsZero(280L);
                     sleepQuiet(35L);
                 }
-                long halChargingFunc = isAdbReady() ? FUNC_ADB : FUNC_MTP;
+                long halChargingFunc = isNativeAdbReady() ? FUNC_ADB : FUNC_MTP;
                 String wantToken = (halChargingFunc == FUNC_ADB) ? "ffs.adb" : "ffs.mtp";
                 if (readTrim(GADGET_DIR + "/UDC").isEmpty() || !listConfigFunctionTargets().toString().contains(wantToken)) {
                     prepareConfigFsForHalIfUdcEmpty();
@@ -3864,8 +3922,8 @@ public final class UsbCtl {
             log("Gadget not yet switched to " + targetFunc + " after setCurrentFunctions; invoking direct HAL fallback");
             prepareConfigFsForHalIfUdcEmpty();
             long halFunc = (targetFunc == FUNC_NONE)
-                    ? (isAdbReady() ? FUNC_ADB : FUNC_MTP)
-                    : (isAdbReady() ? (targetFunc | FUNC_ADB) : targetFunc);
+                    ? (isNativeAdbReady() ? FUNC_ADB : FUNC_MTP)
+                    : (isNativeAdbReady() ? (targetFunc | FUNC_ADB) : targetFunc);
             callHalSetFunctions(halFunc);
         }
     }
@@ -3880,9 +3938,12 @@ public final class UsbCtl {
             if (!readKernelActiveLuns().isEmpty()) return "LUN file active; skip heal";
 
             String udc = readTrim(GADGET_DIR + "/UDC");
+            if (udc.isEmpty() && isAltDusbTransitioning()) {
+                return "AltDusB USB transition in progress; skip heal";
+            }
             long curFuncs = getCurrentFunctionsSafe();
             String links = listConfigFunctionTargets().toString();
-            boolean brokenAdb = isAdbLinkedInConfig() && !isAdbReady();
+            boolean brokenAdb = isNativeAdbLinkedInConfig() && !isNativeAdbReady();
             boolean staleMsc = isStorageFunctionLinked() || isHidLinked();
             boolean splitBrainTether = (curFuncs == FUNC_NONE)
                     && ((links.contains("rndis") && !isNetworkIfaceUp("rndis0"))
@@ -3899,6 +3960,7 @@ public final class UsbCtl {
             if (!udc.isEmpty()) {
                 unbindUdcAndSettle();
             }
+            releaseAltDusbLinkAndWaitLocked();
             clearConfigFunctionLinks();
             deletePathSilent(OS_DESC_LINK);
             destroyUnusedKernelNetFunctionsLocked();
@@ -3920,9 +3982,9 @@ public final class UsbCtl {
             } else if ((curFuncs & FUNC_MTP) != 0) {
                 halFunc = FUNC_MTP;
             } else {
-                halFunc = isAdbReady() ? FUNC_ADB : FUNC_MTP;
+                halFunc = isNativeAdbReady() ? FUNC_ADB : FUNC_MTP;
             }
-            if (isAdbReady()) {
+            if (isNativeAdbReady()) {
                 halFunc |= FUNC_ADB;
             }
             callHalSetFunctions(halFunc);
@@ -3935,7 +3997,8 @@ public final class UsbCtl {
     private void prepareConfigFsForHalIfUdcEmpty() {
         if (readTrim(GADGET_DIR + "/UDC").isEmpty()) {
             deletePathSilent(OS_DESC_LINK);
-            if (isStorageFunctionLinked() || isHidLinked() || (isAdbLinkedInConfig() && !isAdbReady())) {
+            if (isStorageFunctionLinked() || isHidLinked() || (isNativeAdbLinkedInConfig() && !isNativeAdbReady())) {
+                releaseAltDusbLinkAndWaitLocked();
                 clearConfigFunctionLinks();
             }
         }
@@ -5160,6 +5223,7 @@ public final class UsbCtl {
         if (new File(GP_NCM_FUNC_DIR).isDirectory() || new File(GP_RNDIS_FUNC_DIR).isDirectory()) {
             stopSelfNetEngine(false, false);
             unbindUdcAndSettle();
+            releaseAltDusbLinkAndWaitLocked();
             clearConfigFunctionLinks();
             destroyUnusedKernelNetFunctionsLocked();
             mForceRecreateKernelNet = true;
@@ -5438,6 +5502,7 @@ public final class UsbCtl {
                     stopFfsHidEngine(false);
                     stopSelfNetEngine(false, false);
                     unbindUdcAndSettle();
+                    releaseAltDusbLinkAndWaitLocked();
                     clearConfigFunctionLinks();
                     deletePathSilent(OS_DESC_LINK);
                     stopFfsStorageEngine(true);
@@ -5766,7 +5831,7 @@ public final class UsbCtl {
     }
 
     private void waitFunctionsZero(long timeoutMs) {
-        boolean adbReady = isAdbReady();
+        boolean adbReady = isNativeAdbReady();
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         while (SystemClock.elapsedRealtime() < deadline) {
             long cur = getCurrentFunctionsSafe();
@@ -5941,10 +6006,110 @@ public final class UsbCtl {
         return result;
     }
 
-    private static boolean isAdbReady() {
+    // ==================== AltDusB (LSPosed/AltDusB) Compatibility ====================
+
+    private static boolean isAltDusbInstalled() {
+        return new File(ALTDUSB_BIN).canExecute() && new File(ALTDUSB_CONFIG_PATH).isFile();
+    }
+
+    private static boolean isAltDusbDaemonRunning() {
+        if (!isAltDusbInstalled()) return false;
+        return !findPidsByName("altdusb").isEmpty() || new File(ALTDUSB_CONTROL_SOCK).exists();
+    }
+
+    private static Map<String, Object> readAltDusbConfig() {
+        String raw = readTrim(ALTDUSB_CONFIG_PATH);
+        if (raw.isEmpty()) return new LinkedHashMap<>();
+        return JsonUtil.parseObject(raw);
+    }
+
+    private static boolean isAltDusbEnabled() {
+        if (!isAltDusbDaemonRunning()) return false;
+        return JsonUtil.bool(readAltDusbConfig(), "enabled", false);
+    }
+
+    private static String getAltDusbUsbMode() {
+        if (!isAltDusbEnabled()) return "none";
+        return JsonUtil.str(readAltDusbConfig(), "usb", "off").trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isAltDusbUsbAlways() {
+        return "always".equals(getAltDusbUsbMode());
+    }
+
+    private static boolean isAltDusbActiveForAdb() {
+        return isAltDusbEnabled() && !isNativeAdbReady();
+    }
+
+    private static boolean isAltDusbTransitioning() {
+        return new File(ALTDUSB_FUNC_DIR).isDirectory()
+                || new File(ALTDUSB_EARLY_FUNC_DIR).isDirectory();
+    }
+
+    private static boolean configureAltDusbUsbMode(String targetMode) {
+        if (!isAltDusbDaemonRunning()) return false;
+        try {
+            Map<String, Object> cfg = readAltDusbConfig();
+            if (cfg.isEmpty()) return false;
+            String cur = JsonUtil.str(cfg, "usb", "off").trim().toLowerCase(Locale.ROOT);
+            if (targetMode.equals(cur)) return true;
+            cfg.put("usb", targetMode);
+            Map<String, Object> req = new LinkedHashMap<>();
+            req.put("op", "configure");
+            req.put("config", cfg);
+            String json = JsonUtil.stringify(req);
+            String b64 = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(json.getBytes(StandardCharsets.UTF_8));
+            ProcessBuilder pb = new ProcessBuilder(ALTDUSB_BIN, "ctl", "--request", b64);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String out;
+            try (InputStream in = p.getInputStream()) {
+                out = JsonUtil.readAll(in);
+            }
+            boolean finished = p.waitFor(4, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                log("configureAltDusbUsbMode(" + targetMode + ") timed out");
+                return false;
+            }
+            boolean ok = p.exitValue() == 0 && out.contains("\"ok\":true");
+            log("configureAltDusbUsbMode(" + targetMode + "): ok=" + ok
+                    + (ok ? "" : (" out=" + out.trim())));
+            return ok;
+        } catch (Throwable t) {
+            log("configureAltDusbUsbMode(" + targetMode + ") error: " + t);
+            return false;
+        }
+    }
+
+    /**
+     * Cleanly releases AltDusB's ConfigFS link while UDC is unbound and waits briefly for
+     * AltDusB's lifecycle monitor (100ms poll) to reap usb-session & rmdir ffs.altdusb
+     * so its subsequent Stage::Live re-attach never collides with EEXIST.
+     */
+    private static void releaseAltDusbLinkAndWaitLocked() {
+        boolean linked = isAltDusbLinkedInConfig();
+        File funcDir = new File(ALTDUSB_FUNC_DIR);
+        if (!linked && !funcDir.isDirectory()) return;
+        try {
+            Files.deleteIfExists(Paths.get(CONFIG_DIR, ALTDUSB_LINK_NAME));
+        } catch (Throwable ignored) {
+        }
+        long deadline = SystemClock.elapsedRealtime() + 550L;
+        while (SystemClock.elapsedRealtime() < deadline && funcDir.isDirectory()) {
+            sleepQuiet(25L);
+        }
+    }
+
+    private static boolean isNativeAdbReady() {
         boolean procAlive = "running".equals(SystemProperties.get("init.svc.adbd", ""))
                 || !findPidsByName("adbd").isEmpty();
         return procAlive && new File("/dev/usb-ffs/adb/ep1").exists();
+    }
+
+    private static boolean isAdbReady() {
+        return isNativeAdbReady() || isAltDusbUsbAlways();
     }
 
     private static boolean isMtpLinkedInConfig() {
@@ -6046,11 +6211,22 @@ public final class UsbCtl {
         }
     }
 
-    private static boolean isAdbLinkedInConfig() {
+    private static boolean isNativeAdbLinkedInConfig() {
         for (String t : listConfigFunctionTargets()) {
             if (t.contains("ffs.adb")) return true;
         }
         return false;
+    }
+
+    private static boolean isAltDusbLinkedInConfig() {
+        for (String t : listConfigFunctionTargets()) {
+            if (t.contains("ffs.altdusb")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isAdbLinkedInConfig() {
+        return isNativeAdbLinkedInConfig() || isAltDusbLinkedInConfig();
     }
 
     private static List<String> listConfigFunctionTargets() {
@@ -6206,13 +6382,19 @@ public final class UsbCtl {
         boolean mscLinked = isStorageFunctionLinked();
         boolean ffsStorageLinked = isFfsStorageLinked();
         boolean hidLinked = isHidLinked();
-        boolean adbLinked = isAdbLinkedInConfig();
+        boolean nativeAdbLinked = isNativeAdbLinkedInConfig();
+        boolean altDusbLinked = isAltDusbLinkedInConfig();
+        boolean altDusbEnabled = isAltDusbEnabled();
+        String altDusbUsbMode = getAltDusbUsbMode();
+        boolean altDusbAlways = "always".equals(altDusbUsbMode);
         boolean mtpLinked = isMtpLinkedInConfig();
         boolean ncmLinked = isNcmLinkedInConfig();
         boolean rndisLinked = isRndisLinkedInConfig();
         String effNetMode = (mCompositeCustomActive && !"none".equals(mNetMode)) ? mNetMode
                 : (ncmLinked ? "ncm" : (rndisLinked ? "rndis" : "none"));
         String effectiveHidMode = mHidActive ? mHidMode : "none";
+        boolean adbLinked = nativeAdbLinked || altDusbLinked
+                || (altDusbAlways && !"apple".equals(effectiveHidMode));
         int hidStreamPort = (mHidActive && ("ptp".equals(mHidMode) || "apple".equals(mHidMode)))
                 ? HID_TOUCH_STREAM_PORT : HID_STREAM_PORT;
 
@@ -6330,6 +6512,10 @@ public final class UsbCtl {
                 : ("rndis".equals(effNetMode) ? hasUdpPort67ForIface("rndis0") : false));
         m.put("dhcp_port67", dhcp67);
         m.put("adb_ready", isAdbReady());
+        m.put("adb_provider", isNativeAdbReady() ? "adbd" : (altDusbEnabled ? "altdusb" : "none"));
+        m.put("altdusb_enabled", altDusbEnabled);
+        m.put("altdusb_usb_mode", altDusbUsbMode);
+        m.put("altdusb_linked", altDusbLinked);
         m.put("adbd_state", SystemProperties.get("init.svc.adbd", ""));
         m.put("hal_state", halStates.length() == 0 ? "NOT RUNNING" : halStates.toString());
         m.put("charge_suspended", isChargeSuspended());
@@ -6400,8 +6586,13 @@ public final class UsbCtl {
                 + " funcs=" + m.get("active_functions"));
         System.out.println("Charging         : " + (JsonUtil.bool(m, "charge_suspended", false) ? "SUSPENDED" : "ENABLED")
                 + " (battery=" + JsonUtil.str(m, "battery_status", "") + " " + JsonUtil.str(m, "battery_pct", "") + "%)");
+        String adbProv = JsonUtil.str(m, "adb_provider", "none");
         System.out.println("ADB Ready        : " + JsonUtil.bool(m, "adb_ready", false)
-                + " (adbd=" + JsonUtil.str(m, "adbd_state", "") + ")");
+                + " (provider=" + adbProv
+                + ("altdusb".equals(adbProv)
+                ? (", usb=" + JsonUtil.str(m, "altdusb_usb_mode", "off")
+                + ", linked=" + JsonUtil.bool(m, "altdusb_linked", false))
+                : (", adbd=" + JsonUtil.str(m, "adbd_state", ""))) + ")");
         System.out.println("Gadget HAL       : " + JsonUtil.str(m, "hal_state", ""));
         System.out.println("Daemon / SysSrv  : daemon=" + JsonUtil.numInt(m, "daemon_pid", -1)
                 + " system_server=" + JsonUtil.numInt(m, "system_server_pid", -1));
