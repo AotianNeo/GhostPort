@@ -83,7 +83,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *  5. Direct Binder control for charging / MTP / PTP / RNDIS / NCM.
  */
 public final class UsbCtl {
-    public static final String VERSION = "1.3.1";
+    public static final String VERSION = "1.3.3";
 
     private static final String RUNTIME_DIR = "/data/adb/ghostport";
     private static final String VENTOY_DIR = RUNTIME_DIR + "/ventoy";
