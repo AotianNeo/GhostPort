@@ -259,6 +259,7 @@ public final class UsbCtl {
     private int mWatchdogCounter = 0;
 
     // Type-C DRP Host-flip guard & manual role control ("auto" | "device" | "host")
+    private static final int MAX_AUTO_HOST_RECOVERY_ATTEMPTS = 3;
     private volatile String mManualTypeCRole = "auto";
     private volatile String mSavedTypeCPreferredRole = null;
     private volatile boolean mTypeCPortTypeLockedSink = false;
@@ -267,6 +268,8 @@ public final class UsbCtl {
     private int mConsecutiveRecoveries = 0;
     private volatile long mLastHostRecoveryAt = 0L;
     private volatile boolean mHostFlipPendingGadgetRestore = false;
+    private volatile boolean mOtgHostYielded = false;
+    private volatile boolean mAutoHostRecoveryExhausted = false;
     private final AtomicBoolean mHostRecoveryRunning = new AtomicBoolean(false);
     private volatile boolean mForceRecreateKernelNet = false;
 
@@ -1002,13 +1005,25 @@ public final class UsbCtl {
                     msg = ok ? "Power role switched to Source (supplying power)" : "Requested Source power role";
                 } else if ("sink".equals(targetRole) || "lock".equals(targetRole)) {
                     mManualTypeCRole = "device";
-                    lockTypeCPortTypeSinkHard("rpc_role_sink");
-                    forceTypeCBackToDeviceRole("rpc_role_sink", true);
-                    msg = "Locked USB role to Guest (Device)";
+                    mOtgHostYielded = false;
+                    mAutoHostRecoveryExhausted = false;
+                    mHostRecoveryAttempts = 0;
+                    if (!shouldYieldTypeCHostToPeripheral()) {
+                        lockTypeCPortTypeSinkHard("rpc_role_sink");
+                    }
+                    boolean ok = forceTypeCBackToDeviceRole("rpc_role_sink", true);
+                    msg = ok ? "Locked USB role to Guest (Device)"
+                            : (mOtgHostYielded ? "Skipped Device lock: passive OTG / USB storage peripheral attached"
+                                    : "Locked USB role to Guest (Device); awaiting peer handshake");
                 } else {
                     mManualTypeCRole = "device";
+                    mOtgHostYielded = false;
+                    mAutoHostRecoveryExhausted = false;
+                    mHostRecoveryAttempts = 0;
                     boolean ok = forceTypeCBackToDeviceRole("rpc_role_device", true);
-                    msg = ok ? "Switched to USB Guest (Device) role" : "Requested USB Guest (Device) role; awaiting peer handshake";
+                    msg = ok ? "Switched to USB Guest (Device) role"
+                            : (mOtgHostYielded ? "Skipped Device switch: passive OTG / USB storage peripheral attached"
+                                    : "Requested USB Guest (Device) role; awaiting peer handshake");
                 }
                 Map<String, Object> res = buildStatusMap();
                 res.put("ok", true);
@@ -1342,6 +1357,15 @@ public final class UsbCtl {
                 }
             }
 
+            // Reset per-attach OTG yield & retry cap once the USB-C partner physically disconnects
+            if (!isTypeCPartnerConnected() && (mOtgHostYielded || mAutoHostRecoveryExhausted || mHostRecoveryAttempts > 0)) {
+                mOtgHostYielded = false;
+                mAutoHostRecoveryExhausted = false;
+                mHostRecoveryAttempts = 0;
+                mConsecutiveRecoveries = 0;
+                mHostFlipTicks = 0;
+            }
+
             if ("host".equals(mManualTypeCRole)) {
                 // User explicitly chose manual Host/OTG mode: never fight it or touch Gadget HAL!
                 mHostFlipTicks = 0;
@@ -1350,31 +1374,53 @@ public final class UsbCtl {
                 // Active GhostPort peripheral mode (NCM / RNDIS / Virtual Drive / HID) OR manual Guest lock:
                 // 1) Detect & recover from DRP Host-flip (classic iPadOS USB-C PD DR_Swap issue)
                 //    strictly serialized (never piles up mWorker queue or races with /api/mount).
+                //    CRITICAL: NEVER send UCSI resets to a passive non-PD OTG peripheral (USB flash drive,
+                //    card reader, OTG adapter) or while any USB mass-storage device is attached — resetting
+                //    USB-C mid-write corrupts exFAT/FAT32 filesystems!
                 long now = SystemClock.elapsedRealtime();
                 String kState = readTrim("/sys/class/android_usb/android0/state");
                 if ("CONFIGURED".equals(kState) && !curUdc.isEmpty() && !isTypeCFlippedToHost()) {
                     mConsecutiveRecoveries = 0;
+                    mHostRecoveryAttempts = 0;
+                    mAutoHostRecoveryExhausted = false;
                 }
                 long cooldownMs = (mConsecutiveRecoveries >= 3) ? 15000L : 4500L;
                 if (isTypeCFlippedToHost()) {
-                    mHostFlipTicks++;
-                    if (mHostFlipTicks >= 2 && !mHostRecoveryRunning.get()
-                            && (now - mLastHostRecoveryAt) > cooldownMs) {
+                    if (shouldYieldTypeCHostToPeripheral()) {
                         mHostFlipTicks = 0;
-                        mLastHostRecoveryAt = now;
-                        if (mHostRecoveryRunning.compareAndSet(false, true)) {
+                        if (!mOtgHostYielded && mHostRecoveryRunning.compareAndSet(false, true)) {
                             mWorker.execute(() -> {
                                 try {
-                                    forceTypeCBackToDeviceRole("watchdog_ipad_host_flip", false);
+                                    yieldTypeCHostToPeripheral("watchdog_otg_peripheral");
                                 } finally {
-                                    mLastHostRecoveryAt = SystemClock.elapsedRealtime();
                                     mHostRecoveryRunning.set(false);
                                 }
                             });
                         }
+                    } else if (mAutoHostRecoveryExhausted) {
+                        mHostFlipTicks = 0;
+                    } else {
+                        mHostFlipTicks++;
+                        if (mHostFlipTicks >= 2 && !mHostRecoveryRunning.get()
+                                && (now - mLastHostRecoveryAt) > cooldownMs) {
+                            mHostFlipTicks = 0;
+                            mLastHostRecoveryAt = now;
+                            if (mHostRecoveryRunning.compareAndSet(false, true)) {
+                                mWorker.execute(() -> {
+                                    try {
+                                        forceTypeCBackToDeviceRole("watchdog_ipad_host_flip", false);
+                                    } finally {
+                                        mLastHostRecoveryAt = SystemClock.elapsedRealtime();
+                                        mHostRecoveryRunning.set(false);
+                                    }
+                                });
+                            }
+                        }
                     }
                 } else {
                     mHostFlipTicks = 0;
+                    mOtgHostYielded = false;
+                    mAutoHostRecoveryExhausted = false;
                     String dataRole = readTrim("/sys/class/typec/port0/data_role");
                     boolean isDeviceRole = dataRole.isEmpty() || dataRole.contains("[device]");
                     boolean netDead = !"none".equals(mNetMode) && (mFfsNetProc == null || !mFfsNetProc.isAlive());
@@ -5005,6 +5051,10 @@ public final class UsbCtl {
         if (!isTypeCFlippedToHost() && !udcMissing) {
             return;
         }
+        if (shouldYieldTypeCHostToPeripheral()) {
+            yieldTypeCHostToPeripheral(reason);
+            return;
+        }
         log("Pre-bind Type-C guard (" + reason + "): phone is Host or UDC absent; reclaiming Device role via UCSI...");
         if (requestCleanTypeCDeviceRole(reason)) {
             waitForUdcNodeReady(1400L);
@@ -5013,7 +5063,123 @@ public final class UsbCtl {
     }
 
     private boolean isTypeCPartnerConnected() {
-        return new File(TYPEC_PORT0_DIR + "/port0-partner").exists();
+        return new File(TYPEC_PORT0_DIR + "/port0-partner").exists()
+                || new File("/sys/class/typec/port0-partner").exists();
+    }
+
+    private static String readTypeCPartnerPdSupport() {
+        String v = readTrim(TYPEC_PORT0_DIR + "/port0-partner/supports_usb_power_delivery");
+        if (v.isEmpty()) {
+            v = readTrim("/sys/class/typec/port0-partner/supports_usb_power_delivery");
+        }
+        return v;
+    }
+
+    /**
+     * Returns true if any external USB Mass Storage device (usb-storage / uas / USB class 08)
+     * is currently attached to the phone's USB Host controller.
+     */
+    private static boolean hasAttachedUsbHostStorage() {
+        for (String drvDir : new String[]{
+                "/sys/bus/usb/drivers/usb-storage",
+                "/sys/bus/usb/drivers/uas"
+        }) {
+            File dir = new File(drvDir);
+            String[] names = dir.list();
+            if (names != null) {
+                for (String n : names) {
+                    if (n.indexOf(':') > 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        File usbDevs = new File("/sys/bus/usb/devices");
+        File[] children = usbDevs.listFiles();
+        if (children != null) {
+            for (File c : children) {
+                String name = c.getName();
+                if (name.indexOf(':') > 0) {
+                    String ifaceCls = readTrim(c.getAbsolutePath() + "/bInterfaceClass");
+                    if ("08".equals(ifaceCls)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true if an external USB Hub (bDeviceClass=09, excluding Linux root hubs usb1/usb2)
+     * is enumerated on the phone's USB Host bus (e.g., a USB-C PD dock/hub with downstream devices).
+     */
+    private static boolean hasAttachedExternalUsbHub() {
+        File usbDevs = new File("/sys/bus/usb/devices");
+        File[] children = usbDevs.listFiles();
+        if (children == null) return false;
+        for (File c : children) {
+            String name = c.getName();
+            if (name.startsWith("usb") || name.indexOf(':') >= 0) continue;
+            String vid = readTrim(c.getAbsolutePath() + "/idVendor");
+            if (vid.isEmpty() || "1d6b".equalsIgnoreCase(vid)) continue;
+            if ("09".equals(readTrim(c.getAbsolutePath() + "/bDeviceClass"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true when the attached Type-C partner is a passive, non-PD OTG peripheral
+     * (e.g., USB flash drive, card reader, USB-A OTG adapter, mouse/keyboard):
+     * phone is Host + sourcing VBUS power ([source]) and partner reports no USB PD support.
+     * Per USB Type-C Spec, an Rd-only non-PD peripheral can NEVER become a Host or accept
+     * UCSI DR_Swap/PR_Swap; sending UCSI resets only cuts VBUS/PHY and corrupts storage writes.
+     */
+    private boolean isPassiveNonPdOtgPartner() {
+        if (!isTypeCPartnerConnected()) return false;
+        String dr = readTrim(TYPEC_PORT0_DIR + "/data_role");
+        String pr = readTrim(TYPEC_PORT0_DIR + "/power_role");
+        if (!dr.contains("[host]") || !pr.contains("[source]")) {
+            return false;
+        }
+        String pd = readTypeCPartnerPdSupport();
+        return "no".equalsIgnoreCase(pd) || "0".equals(pd);
+    }
+
+    private boolean shouldYieldTypeCHostToPeripheral() {
+        return isTypeCFlippedToHost()
+                && (isPassiveNonPdOtgPartner() || hasAttachedUsbHostStorage() || hasAttachedExternalUsbHub());
+    }
+
+    private void cleanupDanglingKernelNetForHostModeLocked() {
+        // CRITICAL CVE-2026-43421 Guard: if kernel f_ncm/f_rndis was bound to the destroyed gadget.0,
+        // unregister its netdev (unlink + rmdir ncm.gp0/rndis.gp0) IMMEDIATELY before anything polls
+        // RTM_GETLINK on a dangling usb0->dev.parent!
+        if (new File(GP_NCM_FUNC_DIR).isDirectory() || new File(GP_RNDIS_FUNC_DIR).isDirectory()) {
+            stopSelfNetEngine(false, false);
+            unbindUdcAndSettle();
+            clearConfigFunctionLinks();
+            destroyUnusedKernelNetFunctionsLocked();
+            mForceRecreateKernelNet = true;
+        }
+    }
+
+    private void yieldTypeCHostToPeripheral(String reason) {
+        synchronized (mUsbLock) {
+            cleanupDanglingKernelNetForHostModeLocked();
+            if (!mOtgHostYielded) {
+                mOtgHostYielded = true;
+                String dr = readTrim(TYPEC_PORT0_DIR + "/data_role");
+                String pr = readTrim(TYPEC_PORT0_DIR + "/power_role");
+                String pd = readTypeCPartnerPdSupport();
+                boolean stg = hasAttachedUsbHostStorage();
+                log("Type-C guard (" + reason + "): passive OTG / USB storage peripheral detected [data="
+                        + dr + ", power=" + pr + ", pd=" + (pd.isEmpty() ? "?" : pd)
+                        + ", storage=" + stg + "]; yielding USB Host role cleanly (no UCSI reset)");
+            }
+        }
     }
 
     /**
@@ -5024,6 +5190,10 @@ public final class UsbCtl {
     private boolean requestCleanTypeCDeviceRole(String reason) {
         if (!isTypeCPartnerConnected()) {
             log("Type-C guard (" + reason + "): no USB-C partner attached; policy saved for next attach");
+            return false;
+        }
+        if (shouldYieldTypeCHostToPeripheral()) {
+            yieldTypeCHostToPeripheral(reason);
             return false;
         }
         File drFile = new File(TYPEC_PORT0_DIR + "/data_role");
@@ -5095,6 +5265,8 @@ public final class UsbCtl {
             mHostRecoveryAttempts = 0;
             mConsecutiveRecoveries = 0;
             mHostFlipPendingGadgetRestore = false;
+            mOtgHostYielded = false;
+            mAutoHostRecoveryExhausted = false;
         } catch (Throwable t) {
             log("restoreTypeCRoleDefaults note: " + t);
         }
@@ -5188,6 +5360,19 @@ public final class UsbCtl {
             if (!manual && (!isGhostPortDeviceRoleWanted() || !isTypeCFlippedToHost())) {
                 return true;
             }
+            cleanupDanglingKernelNetForHostModeLocked();
+            if (shouldYieldTypeCHostToPeripheral()) {
+                yieldTypeCHostToPeripheral(reason);
+                return false;
+            }
+            if (!manual && mHostRecoveryAttempts >= MAX_AUTO_HOST_RECOVERY_ATTEMPTS) {
+                if (!mAutoHostRecoveryExhausted) {
+                    mAutoHostRecoveryExhausted = true;
+                    log("Type-C guard (" + reason + "): reached max auto-recovery attempts ("
+                            + MAX_AUTO_HOST_RECOVERY_ATTEMPTS + ") for current attach; pausing UCSI retries until replug");
+                }
+                return false;
+            }
             mHostRecoveryAttempts++;
             mConsecutiveRecoveries++;
             int attempt = mHostRecoveryAttempts;
@@ -5196,28 +5381,29 @@ public final class UsbCtl {
             log("Type-C guard (" + reason + ", attempt=" + attempt + "): phone is Host [data=" + beforeDr
                     + ", power=" + beforePr + "]; reclaiming Device role cleanly via UCSI...");
 
-            // CRITICAL CVE-2026-43421 Guard: if kernel f_ncm/f_rndis was bound to the destroyed gadget.0,
-            // unregister its netdev (unlink + rmdir ncm.gp0/rndis.gp0) IMMEDIATELY before anything polls
-            // RTM_GETLINK on a dangling usb0->dev.parent!
-            if (new File(GP_NCM_FUNC_DIR).isDirectory() || new File(GP_RNDIS_FUNC_DIR).isDirectory()) {
-                stopSelfNetEngine(false, false);
-                unbindUdcAndSettle();
-                clearConfigFunctionLinks();
-                destroyUnusedKernelNetFunctionsLocked();
-                mForceRecreateKernelNet = true;
-            }
-
             lockTypeCDevicePreference();
             boolean reclaimed = requestCleanTypeCDeviceRole(reason);
-            if (!reclaimed && new File(TYPEC_PORT0_DIR + "/port_type").canWrite()) {
+            if (!reclaimed && !shouldYieldTypeCHostToPeripheral()
+                    && new File(TYPEC_PORT0_DIR + "/port_type").canWrite()) {
                 lockTypeCPortTypeSinkHard("stage2_port_type_sink");
                 reclaimed = waitForTypeCDeviceRole(1200L);
             }
             if (reclaimed) {
+                mHostRecoveryAttempts = 0;
+                mAutoHostRecoveryExhausted = false;
+                mOtgHostYielded = false;
                 boolean udcReady = waitForUdcNodeReady(1400L);
                 log("Type-C guard: reclaimed [device] (udcReady=" + udcReady + "); re-binding active gadget...");
                 rebindActiveUdcImmediately("ucsi_reclaimed");
                 return true;
+            }
+            if (!manual && mHostRecoveryAttempts >= MAX_AUTO_HOST_RECOVERY_ATTEMPTS) {
+                mAutoHostRecoveryExhausted = true;
+                log("Type-C guard: reached max auto-recovery attempts (" + MAX_AUTO_HOST_RECOVERY_ATTEMPTS
+                        + ") for current attach; pausing UCSI retries until replug (data="
+                        + readTrim(TYPEC_PORT0_DIR + "/data_role") + ", power="
+                        + readTrim(TYPEC_PORT0_DIR + "/power_role") + ")");
+                return false;
             }
             log("Type-C guard: awaiting peer Host enumeration (data="
                     + readTrim(TYPEC_PORT0_DIR + "/data_role") + ", power="
@@ -5239,7 +5425,10 @@ public final class UsbCtl {
                 mManualTypeCRole = "host";
                 mHostFlipTicks = 0;
                 mConsecutiveRecoveries = 0;
+                mHostRecoveryAttempts = 0;
                 mHostFlipPendingGadgetRestore = false;
+                mOtgHostYielded = false;
+                mAutoHostRecoveryExhausted = false;
                 log("Type-C manual switch (" + reason + "): switching to Host role (powerSource=" + powerSource + ")...");
 
                 if (mVirtualDriveActive || mHidActive || mCompositeCustomActive || !"none".equals(mNetMode)
@@ -6070,6 +6259,9 @@ public final class UsbCtl {
         m.put("typec_guard_locked_sink", mTypeCPortTypeLockedSink);
         m.put("typec_manual_role", mManualTypeCRole);
         m.put("typec_partner_connected", isTypeCPartnerConnected());
+        m.put("typec_partner_pd", readTypeCPartnerPdSupport());
+        m.put("typec_otg_yielded", mOtgHostYielded);
+        m.put("usb_host_storage_attached", hasAttachedUsbHostStorage());
         m.put("vbus_online", "1".equals(readTrim("/sys/class/power_supply/usb/online")));
         m.put("vbus_present", "1".equals(readTrim("/sys/class/power_supply/usb/present")));
         m.put("usb_funcs", funcsToName(funcs));
