@@ -367,6 +367,7 @@ type hidEngine struct {
 	hidDesc   []byte
 	tokenFile string
 	verbose   bool
+	wakeLock  *usbWakeLock
 	startTime time.Time
 
 	enabled  atomic.Bool
@@ -439,6 +440,7 @@ func (h *hidEngine) closeEpIn() {
 }
 
 func (h *hidEngine) runEp0Loop() {
+	defer h.wakeLock.SetActive(false, "hid_ep0_exit")
 	var evBuf [12]byte
 	for !h.stopping.Load() {
 		n, err := rawRead(h.ep0Fd, evBuf[:])
@@ -461,10 +463,12 @@ func (h *hidEngine) runEp0Loop() {
 			log.Printf("[hid-ep0] FUNCTIONFS_BIND (%s)", h.profile.ModeName())
 		case ffsEventUnbind:
 			log.Printf("[hid-ep0] FUNCTIONFS_UNBIND")
+			h.wakeLock.SetActive(false, "FUNCTIONFS_UNBIND")
 			h.enabled.Store(false)
 			h.closeEpIn()
 		case ffsEventEnable:
 			log.Printf("[hid-ep0] FUNCTIONFS_ENABLE (%s)", h.profile.ModeName())
+			h.wakeLock.SetActive(true, "FUNCTIONFS_ENABLE")
 			h.profile.Reset()
 			h.ctrlMu.Lock()
 			h.idleRate = 0
@@ -474,16 +478,19 @@ func (h *hidEngine) runEp0Loop() {
 			h.enabled.Store(true)
 		case ffsEventDisable:
 			log.Printf("[hid-ep0] FUNCTIONFS_DISABLE")
+			h.wakeLock.SetActive(false, "FUNCTIONFS_DISABLE")
 			h.enabled.Store(false)
 			h.closeEpIn()
 		case ffsEventSuspend:
 			if h.verbose {
 				log.Printf("[hid-ep0] FUNCTIONFS_SUSPEND")
 			}
+			h.wakeLock.SetActive(false, "FUNCTIONFS_SUSPEND")
 		case ffsEventResume:
 			if h.verbose {
 				log.Printf("[hid-ep0] FUNCTIONFS_RESUME")
 			}
+			h.wakeLock.SetActive(true, "FUNCTIONFS_RESUME")
 		case ffsEventSetup:
 			reqType := evBuf[0]
 			req := evBuf[1]
@@ -790,8 +797,9 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 		log.Fatalf("cannot read valid RPC token from %s: %v", tokenFile, err)
 	}
 
-	hardenProcess(hidWakeLockName)
-	defer releaseWakeLock(hidWakeLockName)
+	hardenProcess()
+	hidWL := newUSBWakeLock(hidWakeLockName)
+	defer hidWL.Close()
 
 	ep0Path := filepath.Join(ffsDir, "ep0")
 	ep0Fd, err := syscall.Open(ep0Path, syscall.O_RDWR, 0)
@@ -828,6 +836,7 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 
 	eng := newHidEngine(ep0Fd, -1, profile, tokenFile, verbose)
 	eng.ffsDir = ffsDir
+	eng.wakeLock = hidWL
 
 	log.Printf("GhostPort v1.2.1 Precision HID Engine ready (mode=%s, dynamic ep1, reportDesc=%dB, polling=1000Hz, stream=%s)",
 		profile.ModeName(), len(rd), listenAddr)
@@ -851,6 +860,6 @@ func runHidMode(mode, ffsDir, readyFile string, streamPort int, tokenFile string
 		_ = os.Remove(readyFile)
 	}
 	_ = syscall.Close(ep0Fd)
-	releaseWakeLock(hidWakeLockName)
+	hidWL.Close()
 	os.Exit(0)
 }

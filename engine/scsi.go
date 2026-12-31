@@ -117,9 +117,10 @@ type botEngine struct {
 	ffsDir string // non-empty in production FunctionFS mode -> dynamic ep1/ep2 open on ENABLE, close on DISABLE/UNBIND
 	tr     bulkTransport
 
-	luns    []*lunUnit
-	maxLun  byte
-	verbose bool
+	luns     []*lunUnit
+	maxLun   byte
+	verbose  bool
+	wakeLock *usbWakeLock
 
 	stateMu           sync.Mutex
 	stateCond         *sync.Cond

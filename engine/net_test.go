@@ -126,7 +126,7 @@ func TestNcmNtb16MultiFrameRoundTrip(t *testing.T) {
 }
 
 func TestDHCPv4DiscoverRequestAndStaleIPNak(t *testing.T) {
-	cfg, err := parseNetConfig("kernel", "ncm", "", "", "usb0", "192.168.177.1", "192.168.177.2", 24, "1.1.1.1,8.8.8.8", true, "", "", false)
+	cfg, err := parseNetConfig("kernel", "ncm", "", "", "usb0", "192.168.177.1", "192.168.177.2", 24, "1.1.1.1,8.8.8.8", true, "", "", "", false)
 	if err != nil {
 		t.Fatalf("parseNetConfig: %v", err)
 	}

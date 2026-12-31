@@ -213,10 +213,11 @@ func decodeNcmNtb16(buf []byte) [][]byte {
 // ==================== FunctionFS NCM Bridge Runtime ====================
 
 type ncmFfsBridge struct {
-	ffsDir  string
-	ep0Fd   int
-	netDev  l2FastDev
-	verbose bool
+	ffsDir      string
+	ep0Fd       int
+	netDev      l2FastDev
+	verbose     bool
+	onUSBActive func(active bool, reason string)
 
 	stopping     atomic.Bool
 	ntbInputSize atomic.Uint32
@@ -231,7 +232,13 @@ type ncmFfsBridge struct {
 	txTid atomic.Int32
 }
 
-func startNcmFfsBridge(ffsDir string, netDev l2FastDev, verbose bool) (func(), error) {
+func (b *ncmFfsBridge) setUSBActive(active bool, reason string) {
+	if b.onUSBActive != nil {
+		b.onUSBActive(active, reason)
+	}
+}
+
+func startNcmFfsBridge(ffsDir string, netDev l2FastDev, verbose bool, onUSBActive func(bool, string)) (func(), error) {
 	ep0Path := filepath.Join(ffsDir, "ep0")
 	ep0Fd, err := syscall.Open(ep0Path, syscall.O_RDWR, 0)
 	if err != nil {
@@ -249,13 +256,14 @@ func startNcmFfsBridge(ffsDir string, netDev l2FastDev, verbose bool) (func(), e
 	}
 
 	b := &ncmFfsBridge{
-		ffsDir:  ffsDir,
-		ep0Fd:   ep0Fd,
-		netDev:  netDev,
-		verbose: verbose,
-		ep1Fd:   -1,
-		ep2Fd:   -1,
-		ep3Fd:   -1,
+		ffsDir:      ffsDir,
+		ep0Fd:       ep0Fd,
+		netDev:      netDev,
+		verbose:     verbose,
+		onUSBActive: onUSBActive,
+		ep1Fd:       -1,
+		ep2Fd:       -1,
+		ep3Fd:       -1,
 	}
 	b.ntbInputSize.Store(ncmMaxNtbSize)
 
@@ -330,6 +338,7 @@ func (b *ncmFfsBridge) deactivateEndpoints() {
 }
 
 func (b *ncmFfsBridge) runEp0Loop() {
+	defer b.setUSBActive(false, "ncm_ep0_exit")
 	var ev [12]byte
 	for !b.stopping.Load() {
 		n, err := rawRead(b.ep0Fd, ev[:])
@@ -351,13 +360,26 @@ func (b *ncmFfsBridge) runEp0Loop() {
 			log.Printf("[ncm-ep0] FUNCTIONFS_BIND")
 		case ffsEventUnbind:
 			log.Printf("[ncm-ep0] FUNCTIONFS_UNBIND")
+			b.setUSBActive(false, "FUNCTIONFS_UNBIND")
 			b.deactivateEndpoints()
 		case ffsEventEnable:
 			log.Printf("[ncm-ep0] FUNCTIONFS_ENABLE")
+			b.setUSBActive(true, "FUNCTIONFS_ENABLE")
 			b.activateEndpoints()
 		case ffsEventDisable:
 			log.Printf("[ncm-ep0] FUNCTIONFS_DISABLE")
+			b.setUSBActive(false, "FUNCTIONFS_DISABLE")
 			b.deactivateEndpoints()
+		case ffsEventSuspend:
+			if b.verbose {
+				log.Printf("[ncm-ep0] FUNCTIONFS_SUSPEND")
+			}
+			b.setUSBActive(false, "FUNCTIONFS_SUSPEND")
+		case ffsEventResume:
+			if b.verbose {
+				log.Printf("[ncm-ep0] FUNCTIONFS_RESUME")
+			}
+			b.setUSBActive(true, "FUNCTIONFS_RESUME")
 		case ffsEventSetup:
 			reqType, req, _, _, wLength := parseFfsSetupEvent(ev[:])
 			b.handleSetup(reqType, req, wLength)

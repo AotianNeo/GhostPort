@@ -48,10 +48,28 @@ type netEngineConfig struct {
 	PrefixLen  int
 	SubnetCIDR string
 	DNSServers []net.IP
-	FollowVPN  bool
-	ReadyFile  string
-	StatusFile string
-	Verbose    bool
+	FollowVPN   bool
+	ReadyFile   string
+	StatusFile  string
+	ControlFile string
+	Verbose     bool
+}
+
+func loadNetControlFollowVPN(path string) (bool, bool) {
+	if strings.TrimSpace(path) == "" {
+		return false, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	var payload struct {
+		FollowVPN *bool `json:"follow_vpn"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.FollowVPN == nil {
+		return false, false
+	}
+	return *payload.FollowVPN, true
 }
 
 type netLiveStatus struct {
@@ -99,7 +117,7 @@ func resolveKernelIfaceFromFuncDir(funcDir, fallback string) string {
 	return ""
 }
 
-func parseNetConfig(mode, protoLabel, ffsDir, funcDir, iface, gwStr, clientStr string, prefix int, dnsCSV string, followVPN bool, readyFile, statusFile string, verbose bool) (*netEngineConfig, error) {
+func parseNetConfig(mode, protoLabel, ffsDir, funcDir, iface, gwStr, clientStr string, prefix int, dnsCSV string, followVPN bool, readyFile, statusFile, controlFile string, verbose bool) (*netEngineConfig, error) {
 	if gwStr == "" {
 		gwStr = defaultNetGateway
 	}
@@ -157,10 +175,11 @@ func parseNetConfig(mode, protoLabel, ffsDir, funcDir, iface, gwStr, clientStr s
 		PrefixLen:  prefix,
 		SubnetCIDR: cidr,
 		DNSServers: dnsList,
-		FollowVPN:  followVPN,
-		ReadyFile:  readyFile,
-		StatusFile: statusFile,
-		Verbose:    verbose,
+		FollowVPN:   followVPN,
+		ReadyFile:   readyFile,
+		StatusFile:  statusFile,
+		ControlFile: strings.TrimSpace(controlFile),
+		Verbose:     verbose,
 	}, nil
 }
 
@@ -842,21 +861,41 @@ func writeNetStatusFile(cfg *netEngineConfig, backend string, up upstreamTarget,
 // ==================== Main Unified Net Engine Entrypoint ====================
 
 func runNetMode(cfg *netEngineConfig) {
-	hardenProcess(netWakeLockName)
-	defer releaseWakeLock(netWakeLockName)
+	hardenProcess()
+	netWL := newUSBWakeLock(netWakeLockName)
+	defer netWL.Close()
 
+	if v, ok := loadNetControlFollowVPN(cfg.ControlFile); ok {
+		cfg.FollowVPN = v
+	}
+
+	reloadCh := make(chan struct{}, 1)
 	usr1Ch := make(chan os.Signal, 4)
 	signal.Notify(usr1Ch, syscall.SIGUSR1)
 	go func() {
 		for range usr1Ch {
+			select {
+			case reloadCh <- struct{}{}:
+			default:
+			}
 		}
 	}()
 
 	var (
-		fastDev    l2FastDev
-		ffsStopper func()
-		backend    string
+		fastDev      l2FastDev
+		ffsStopper   func()
+		backend      string
+		ffsUSBActive atomic.Bool
 	)
+	usbEventCh := make(chan struct{}, 1)
+	onFfsUSBActive := func(active bool, reason string) {
+		ffsUSBActive.Store(active)
+		netWL.SetActive(active, reason)
+		select {
+		case usbEventCh <- struct{}{}:
+		default:
+		}
+	}
 
 	switch cfg.Mode {
 	case "kernel":
@@ -874,7 +913,7 @@ func runNetMode(cfg *netEngineConfig) {
 			log.Fatalf("[net] open fast L2 dev %q: %v", cfg.Iface, err)
 		}
 		cfg.Iface = fastDev.Name()
-		stopper, err := startRndisFfsBridge(cfg.FfsDir, fastDev, cfg.Verbose)
+		stopper, err := startRndisFfsBridge(cfg.FfsDir, fastDev, cfg.Verbose, onFfsUSBActive)
 		if err != nil {
 			_ = fastDev.Close()
 			log.Fatalf("[net] start FunctionFS RNDIS bridge: %v", err)
@@ -888,7 +927,7 @@ func runNetMode(cfg *netEngineConfig) {
 			log.Fatalf("[net] open fast L2 dev %q: %v", cfg.Iface, err)
 		}
 		cfg.Iface = fastDev.Name()
-		stopper, err := startNcmFfsBridge(cfg.FfsDir, fastDev, cfg.Verbose)
+		stopper, err := startNcmFfsBridge(cfg.FfsDir, fastDev, cfg.Verbose, onFfsUSBActive)
 		if err != nil {
 			_ = fastDev.Close()
 			log.Fatalf("[net] start FunctionFS NCM bridge: %v", err)
@@ -901,9 +940,38 @@ func runNetMode(cfg *netEngineConfig) {
 	var (
 		ifaceConfigured bool
 		dhcpSrv         *dhcpServer
+		lastUp          upstreamTarget
+		lastLinkOK      bool
+		wasUSBActive    bool
 	)
 	router := newNetRouter(cfg)
-	setupForIface := func() (upstreamTarget, bool) {
+
+	syncUSBState := func() (usbActive bool, becameActive bool) {
+		if cfg.Mode == "kernel" {
+			usbActive = isUSBHostAttachedDefault(cfg.Iface)
+			if usbActive {
+				netWL.SetActive(true, "usb_configured")
+			} else {
+				netWL.SetActive(false, "usb_disconnected")
+			}
+		} else {
+			usbActive = ffsUSBActive.Load()
+		}
+		becameActive = usbActive && !wasUSBActive
+		wasUSBActive = usbActive
+		return usbActive, becameActive
+	}
+
+	syncControl := func() bool {
+		if v, ok := loadNetControlFollowVPN(cfg.ControlFile); ok && v != cfg.FollowVPN {
+			cfg.FollowVPN = v
+			log.Printf("[net] reloaded follow_vpn=%v from %s", cfg.FollowVPN, cfg.ControlFile)
+			return true
+		}
+		return false
+	}
+
+	setupForIface := func(forceRoute bool) (upstreamTarget, bool) {
 		if cfg.Mode == "kernel" {
 			if resolved := resolveKernelIfaceFromFuncDir(cfg.FuncDir, cfg.Iface); resolved != "" {
 				if resolved != cfg.Iface {
@@ -934,23 +1002,32 @@ func runNetMode(cfg *netEngineConfig) {
 				log.Printf("[net] DHCP bind pending on %s: %v", cfg.Iface, err)
 			}
 		}
-		up := router.SyncUpstream()
+		var up upstreamTarget
+		if forceRoute {
+			up = router.ForceReapply()
+		} else {
+			up = router.SyncUpstream()
+		}
+		lastUp = up
+		lastLinkOK = linkOK
 		return up, linkOK
 	}
 
-	up, linkOK := setupForIface()
+	usbActive, _ := syncUSBState()
+	up, linkOK := setupForIface(false)
 	writeNetStatusFile(cfg, backend, up, dhcpSrv != nil, linkOK)
 	if cfg.ReadyFile != "" {
 		_ = os.WriteFile(cfg.ReadyFile, []byte("READY\n"), 0600)
 	}
-	log.Printf("GhostPort Self-Owned USB Net Engine ready (backend=%s, iface=%s, gw=%s/%d, client=%s, followVPN=%v, upstream=%s[vpn=%v])",
-		backend, cfg.Iface, cfg.GatewayIP, cfg.PrefixLen, cfg.ClientIP, cfg.FollowVPN, up.Iface, up.ViaVPN)
+	log.Printf("GhostPort Self-Owned USB Net Engine ready (backend=%s, iface=%s, gw=%s/%d, client=%s, followVPN=%v, upstream=%s[vpn=%v], usbActive=%v)",
+		backend, cfg.Iface, cfg.GatewayIP, cfg.PrefixLen, cfg.ClientIP, cfg.FollowVPN, up.Iface, up.ViaVPN, usbActive)
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
 	// Fast 150ms poll initially until interface + DHCP are live (catches UDC bind within ~150ms!),
-	// then steady 1500ms keeper & VPN upstream sync.
+	// then steady 1500ms keeper & VPN upstream sync. While USB is disconnected and interface+DHCP
+	// are already armed, skip expensive ip/iptables upstream audits so the SoC can stay asleep.
 	fastTicker := time.NewTicker(150 * time.Millisecond)
 	defer fastTicker.Stop()
 	steadyTicker := time.NewTicker(1500 * time.Millisecond)
@@ -959,15 +1036,41 @@ func runNetMode(cfg *netEngineConfig) {
 	for {
 		select {
 		case <-fastTicker.C:
+			usbActive, becameActive := syncUSBState()
+			ctrlChanged := syncControl()
 			if ifaceConfigured && dhcpSrv != nil {
 				fastTicker.Stop()
-				continue
+				if !usbActive && !ctrlChanged {
+					continue
+				}
 			}
-			up, linkOK = setupForIface()
+			up, linkOK = setupForIface(becameActive || ctrlChanged)
 			writeNetStatusFile(cfg, backend, up, dhcpSrv != nil, linkOK)
 		case <-steadyTicker.C:
-			up, linkOK = setupForIface()
+			usbActive, becameActive := syncUSBState()
+			ctrlChanged := syncControl()
+			if !usbActive && ifaceConfigured && dhcpSrv != nil && !ctrlChanged {
+				continue
+			}
+			up, linkOK = setupForIface(becameActive || ctrlChanged)
 			writeNetStatusFile(cfg, backend, up, dhcpSrv != nil, linkOK)
+		case <-usbEventCh:
+			usbActive, becameActive := syncUSBState()
+			if usbActive || !ifaceConfigured || dhcpSrv == nil {
+				up, linkOK = setupForIface(becameActive)
+				writeNetStatusFile(cfg, backend, up, dhcpSrv != nil, linkOK)
+			}
+		case <-reloadCh:
+			usbActive, becameActive := syncUSBState()
+			if syncControl() {
+				if usbActive || !ifaceConfigured || dhcpSrv == nil {
+					up, linkOK = setupForIface(true)
+				}
+				writeNetStatusFile(cfg, backend, lastUp, dhcpSrv != nil, lastLinkOK)
+			} else if becameActive {
+				up, linkOK = setupForIface(true)
+				writeNetStatusFile(cfg, backend, up, dhcpSrv != nil, linkOK)
+			}
 		case sig := <-sigCh:
 			log.Printf("[net] received %v; shutting down self-owned net engine (%s)...", sig, backend)
 			if dhcpSrv != nil {
@@ -986,7 +1089,7 @@ func runNetMode(cfg *netEngineConfig) {
 			if cfg.StatusFile != "" {
 				_ = os.Remove(cfg.StatusFile)
 			}
-			releaseWakeLock(netWakeLockName)
+			netWL.Close()
 			os.Exit(0)
 		}
 	}

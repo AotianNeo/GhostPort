@@ -286,20 +286,10 @@ func haltEndpoint(epFd int, isIn bool) {
 	}
 }
 
-func hardenProcess(lockName string) {
-	// Immune from Android Low Memory Killer during long OS installations / active HID sessions
-	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("-1000\n"), 0644)
-	// Prevent screen-off deep suspend from throttling/dropping USB DWC3 during boot or touch streaming
-	_ = os.WriteFile("/sys/power/wake_lock", []byte(lockName+"\n"), 0644)
-}
-
-func releaseWakeLock(lockName string) {
-	_ = os.WriteFile("/sys/power/wake_unlock", []byte(lockName+"\n"), 0644)
-}
-
 // ==================== EP0 Control Event Loop ====================
 
 func (e *botEngine) runEp0Loop() {
+	defer e.wakeLock.SetActive(false, "ep0_exit")
 	var evBuf [12]byte
 	for !e.stopping.Load() {
 		n, err := rawRead(e.ep0Fd, evBuf[:])
@@ -322,24 +312,29 @@ func (e *botEngine) runEp0Loop() {
 			log.Printf("[ep0] FUNCTIONFS_BIND")
 		case ffsEventUnbind:
 			log.Printf("[ep0] FUNCTIONFS_UNBIND")
+			e.wakeLock.SetActive(false, "FUNCTIONFS_UNBIND")
 			e.deactivateAndCloseEndpoints()
 			e.syncAllLuns()
 		case ffsEventEnable:
 			log.Printf("[ep0] FUNCTIONFS_ENABLE")
+			e.wakeLock.SetActive(true, "FUNCTIONFS_ENABLE")
 			e.resetAllLuns()
 			e.setEnabled(true)
 		case ffsEventDisable:
 			log.Printf("[ep0] FUNCTIONFS_DISABLE")
+			e.wakeLock.SetActive(false, "FUNCTIONFS_DISABLE")
 			e.deactivateAndCloseEndpoints()
 			e.syncAllLuns()
 		case ffsEventSuspend:
 			if e.verbose {
 				log.Printf("[ep0] FUNCTIONFS_SUSPEND")
 			}
+			e.wakeLock.SetActive(false, "FUNCTIONFS_SUSPEND")
 		case ffsEventResume:
 			if e.verbose {
 				log.Printf("[ep0] FUNCTIONFS_RESUME")
 			}
+			e.wakeLock.SetActive(true, "FUNCTIONFS_RESUME")
 		case ffsEventSetup:
 			reqType := evBuf[0]
 			req := evBuf[1]
@@ -397,6 +392,7 @@ func main() {
 	netDNS := flag.String("net-dns", defaultNetDNSServers, "Comma-separated DNS servers offered via DHCP")
 	netFollowVPN := flag.Bool("net-follow-vpn", true, "Route PC traffic automatically through active phone VPN (tun0/wg0/tailscale0)")
 	netStatusFile := flag.String("net-status-file", "", "Optional JSON file updated with live USB network/VPN status")
+	netControlFile := flag.String("net-control-file", "", "Optional JSON control file polled/reloaded on SIGUSR1 (e.g. {\"follow_vpn\":false})")
 	streamPort := flag.Int("stream-port", 22293, "Loopback TCP port for 36-byte binary HID frames")
 	tokenFile := flag.String("token-file", "", "Path to RPC authentication token file for HID stream server")
 	verbose := flag.Bool("v", false, "Verbose SCSI/EP0/HID logging")
@@ -436,7 +432,7 @@ func main() {
 
 	if *netMode != "" {
 		ncfg, err := parseNetConfig(*netMode, *netProto, *ffsDir, *netFuncDir, *netIface, *netGateway, *netClient,
-			*netPrefix, *netDNS, *netFollowVPN, *readyFile, *netStatusFile, *verbose)
+			*netPrefix, *netDNS, *netFollowVPN, *readyFile, *netStatusFile, *netControlFile, *verbose)
 		if err != nil {
 			log.Fatalf("net config error: %v", err)
 		}
@@ -448,8 +444,9 @@ func main() {
 		log.Fatalf("at least one --lun is required (or specify --hid-mode / --net-mode)")
 	}
 
-	hardenProcess(storageWakeLockName)
-	defer releaseWakeLock(storageWakeLockName)
+	hardenProcess()
+	storageWL := newUSBWakeLock(storageWakeLockName)
+	defer storageWL.Close()
 
 	maxIdx := 0
 	parsed := make(map[int]*lunUnit)
@@ -508,12 +505,13 @@ func main() {
 	}
 
 	eng := &botEngine{
-		ep0Fd:   ep0Fd,
-		ffsDir:  *ffsDir,
-		luns:    lunSlice,
-		maxLun:  byte(maxIdx),
-		verbose: *verbose,
-		ioBuf:   make([]byte, ioChunkBytes),
+		ep0Fd:    ep0Fd,
+		ffsDir:   *ffsDir,
+		luns:     lunSlice,
+		maxLun:   byte(maxIdx),
+		verbose:  *verbose,
+		wakeLock: storageWL,
+		ioBuf:    make([]byte, ioChunkBytes),
 	}
 	eng.stateCond = sync.NewCond(&eng.stateMu)
 
@@ -544,6 +542,6 @@ func main() {
 		_ = os.Remove(*readyFile)
 	}
 	_ = syscall.Close(ep0Fd)
-	releaseWakeLock(storageWakeLockName)
+	storageWL.Close()
 	os.Exit(0)
 }
